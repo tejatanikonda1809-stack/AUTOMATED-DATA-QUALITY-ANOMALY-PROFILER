@@ -5,3 +5,8 @@ venv/
 .env
 generated_reports/
 *.pdf
+uploads/
+*.docx
+CleanCore_Workflow_Flowchart.png
+CleanCore_Test_Dataset.csv
+Dataset_Issue_Reference.txt
