@@ -81,13 +81,13 @@ def set_ds(sid: str, dataset_key: str, ds: dict):
             _sessions[sid][dataset_key] = ds
 
 
-def set_original(sid: str, dataset_key: str, df: pd.DataFrame, source_info: dict):
+def set_original(sid: str, dataset_key: str, df: pd.DataFrame, source_info: dict, take_ownership: bool = False):
     dataset_key = normalize_key(dataset_key)
     with _lock:
         sess = _sessions.get(sid)
         if not sess:
             return
-        sess[dataset_key]["original_df"] = df.copy()
+        sess[dataset_key]["original_df"] = df if take_ownership else df.copy()
         sess[dataset_key]["working_df"] = df.copy()
         sess[dataset_key]["finalized_df"] = None
         sess[dataset_key]["source_info"] = source_info
@@ -98,6 +98,42 @@ def set_original(sid: str, dataset_key: str, df: pd.DataFrame, source_info: dict
         sess[dataset_key]["resolved_outliers"] = []
         sess[dataset_key]["resolved_suspicious"] = []
         sess[dataset_key]["state"] = "uploaded"
+
+
+def set_upload_file(sid: str, dataset_key: str, filepath: str, filename: str, size_mb: float):
+    """Store uploaded workbook disk path on session, removing any replaced file safely."""
+    import os
+    dataset_key = normalize_key(dataset_key)
+    old_path = None
+    with _lock:
+        sess = _sessions.get(sid)
+        if not sess:
+            return
+        old_path = sess.pop(f"_upload_path_{dataset_key}", None)
+        sess.pop(f"_excel_bytes_{dataset_key}", None)
+        sess[f"_upload_path_{dataset_key}"] = filepath
+        sess[f"_excel_filename_{dataset_key}"] = filename
+        sess[f"_excel_sizemb_{dataset_key}"] = size_mb
+    if old_path and old_path != filepath and os.path.exists(old_path):
+        try:
+            os.remove(old_path)
+        except OSError:
+            pass
+
+
+def get_upload_file(sid: str, dataset_key: str) -> dict:
+    """Return uploaded file metadata ({path, bytes, filename, size_mb}) if present."""
+    dataset_key = normalize_key(dataset_key)
+    with _lock:
+        sess = _sessions.get(sid)
+        if not sess:
+            return {}
+        return {
+            "path": sess.get(f"_upload_path_{dataset_key}"),
+            "bytes": sess.get(f"_excel_bytes_{dataset_key}"),
+            "filename": sess.get(f"_excel_filename_{dataset_key}", "workbook.xlsx"),
+            "size_mb": sess.get(f"_excel_sizemb_{dataset_key}", 0),
+        }
 
 
 def get_working_df(sid: str, dataset_key: str) -> Optional[pd.DataFrame]:
@@ -438,5 +474,14 @@ def get_comparison(sid: str) -> Optional[dict]:
 
 
 def delete_session(sid: str):
+    import os
     with _lock:
-        _sessions.pop(sid, None)
+        sess = _sessions.pop(sid, None)
+    if sess:
+        for dk in ("single", "ref", "cur"):
+            p = sess.get(f"_upload_path_{dk}")
+            if p and os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass

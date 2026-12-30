@@ -229,78 +229,222 @@ function wireDropzone(container, dataset) {
 
   if (!dropzone || !fileInput) return;
 
-  dropzone.onclick = () => fileInput.click();
-  dropzone.ondragover = e => { e.preventDefault(); dropzone.classList.add("drag-over"); };
+  dropzone.onclick = () => {
+    if (!container._uploadBusy) fileInput.click();
+  };
+  dropzone.ondragover = e => { e.preventDefault(); if (!container._uploadBusy) dropzone.classList.add("drag-over"); };
   dropzone.ondragleave = () => dropzone.classList.remove("drag-over");
   dropzone.ondrop = e => {
     e.preventDefault();
     dropzone.classList.remove("drag-over");
-    if (e.dataTransfer.files && e.dataTransfer.files.length) {
+    if (!container._uploadBusy && e.dataTransfer.files && e.dataTransfer.files.length) {
       processFile(e.dataTransfer.files[0], container, dataset);
     }
   };
 
   fileInput.onchange = () => {
-    if (fileInput.files && fileInput.files.length) {
-      processFile(fileInput.files[0], container, dataset);
+    if (!container._uploadBusy && fileInput.files && fileInput.files.length) {
+      const chosen = fileInput.files[0];
+      fileInput.value = "";
+      processFile(chosen, container, dataset);
     }
   };
 
   const btnLoadExcel = container.querySelector("#btn-load-excel-sheet");
   if (btnLoadExcel) {
     btnLoadExcel.onclick = async () => {
+      if (container._uploadBusy) return;
       const sheet = container.querySelector("#excel-sheet-select").value;
       if (!sheet) return;
-      alertBox.innerHTML = `<div class="alert alert-info">⏳ Loading sheet '${escHtml(sheet)}'...</div>`;
+      const fname = container._lastUploadMeta?.filename || container.querySelector("#excel-filename-label")?.textContent || "Excel Workbook";
+      const sizeText = container._lastUploadMeta?.sizeText || "";
+
+      container._uploadBusy = true;
+      btnLoadExcel.disabled = true;
+      dropzone.style.pointerEvents = "none";
+      dropzone.style.opacity = "0.7";
+
+      renderProgressAlert(alertBox, {
+        filename: fname,
+        sizeText: sizeText || "Workbook",
+        percent: 10,
+        phaseText: `Reading worksheet '${sheet}'`,
+        detailText: "Preparing Excel stream...",
+      });
+
       try {
-        const res = await api.loadExcelSheet(sheet, dataset);
+        const initRes = await api.loadExcelSheetAsync(sheet, dataset);
+        let finalRes = initRes;
+        if (initRes.job_id) {
+          finalRes = await api.pollUploadJob(initRes.job_id, (job) => {
+            renderProgressAlert(alertBox, {
+              filename: fname,
+              sizeText: sizeText || "Workbook",
+              percent: job.progress ?? 50,
+              phaseText: job.stage === "analyzing" ? "Analyzing dataset" : `Reading worksheet '${sheet}'`,
+              detailText: job.message || "",
+            });
+          });
+        }
         state.datasetStates[dataset] = "uploaded";
-        showDatasetReady(container, res, dataset);
-        alertBox.innerHTML = `<div class="alert alert-success">✓ Loaded worksheet '${escHtml(sheet)}' successfully.</div>`;
+        showDatasetReady(container, finalRes, dataset);
+        const rows = finalRes.source_info?.rows ?? 0;
+        const cols = finalRes.source_info?.cols ?? 0;
+        alertBox.innerHTML = `<div class="alert alert-success">✓ Loaded worksheet '<strong>${escHtml(sheet)}</strong>' from <strong>${escHtml(fname)}</strong> (${rows.toLocaleString()} rows × ${cols} columns).</div>`;
       } catch (e) {
-        alertBox.innerHTML = `<div class="alert alert-error">✗ Unable to load sheet: ${escHtml(e.message)}</div>`;
+        alertBox.innerHTML = `<div class="alert alert-error">✗ Unable to load worksheet '${escHtml(sheet)}': ${escHtml(e.message)}</div>`;
+      } finally {
+        container._uploadBusy = false;
+        btnLoadExcel.disabled = false;
+        dropzone.style.pointerEvents = "";
+        dropzone.style.opacity = "";
       }
     };
   }
 }
 
+function formatFileSize(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function renderProgressAlert(alertBox, { filename, sizeText, percent = 0, phaseText = "", detailText = "" }) {
+  const pct = Math.max(0, Math.min(100, Math.round(percent)));
+  alertBox.innerHTML = `
+    <div class="alert alert-info" style="display:block">
+      <div style="display:flex; align-items:center; justify-content:space-between; gap:0.5rem; margin-bottom:0.45rem">
+        <span>⏳ <strong>${escHtml(filename)}</strong> <span style="opacity:0.8">(${escHtml(sizeText)})</span></span>
+        <span style="font-weight:700; font-size:0.8125rem">${pct}%</span>
+      </div>
+      <div style="height:6px; background:rgba(59,91,253,0.16); border-radius:999px; overflow:hidden; margin-bottom:0.45rem">
+        <div style="height:100%; width:${pct}%; background:var(--accent); border-radius:999px; transition:width 0.2s ease"></div>
+      </div>
+      <div style="font-size:0.75rem; opacity:0.9">
+        <strong>${escHtml(phaseText)}</strong>${detailText ? ` — ${escHtml(detailText)}` : ""}
+      </div>
+    </div>
+  `;
+}
+
 async function processFile(file, container, dataset) {
   const alertBox = container.querySelector("#upload-alerts");
+  const dropzone = container.querySelector("#file-dropzone");
   const filename = file.name || "";
   const ext = filename.split(".").pop().toLowerCase();
+  const sizeText = formatFileSize(file.size);
 
   if (!["csv", "xlsx", "xls"].includes(ext)) {
-    alertBox.innerHTML = `<div class="alert alert-error">✗ Unsupported file type '${escHtml(filename)}'. Only CSV, XLSX, and XLS files are supported.</div>`;
+    alertBox.innerHTML = `<div class="alert alert-error">✗ Unsupported file type '${escHtml(filename)}'. Only XLSX, XLS, and CSV files are supported.</div>`;
     return;
   }
 
-  alertBox.innerHTML = `<div class="alert alert-info">⏳ Uploading and reading file <strong>${escHtml(filename)}</strong>...</div>`;
+  if (file.size === 0) {
+    alertBox.innerHTML = `<div class="alert alert-error">✗ The selected file '<strong>${escHtml(filename)}</strong>' is empty (0 bytes).</div>`;
+    return;
+  }
+
+  const cfg = await api.getUploadConfig();
+  const maxMb = cfg.max_upload_mb || 100;
+  if (file.size > maxMb * 1024 * 1024) {
+    alertBox.innerHTML = `<div class="alert alert-error">✗ File '<strong>${escHtml(filename)}</strong>' (${escHtml(sizeText)}) exceeds the maximum upload limit of ${maxMb} MB. Please reduce or split the dataset and try again.</div>`;
+    return;
+  }
+
+  container._uploadBusy = true;
+  if (dropzone) {
+    dropzone.style.pointerEvents = "none";
+    dropzone.style.opacity = "0.7";
+  }
+  container._lastUploadMeta = { filename, sizeText };
+
+  renderProgressAlert(alertBox, {
+    filename,
+    sizeText,
+    percent: 0,
+    phaseText: "Uploading file",
+    detailText: `Sending ${sizeText} to server...`,
+  });
 
   try {
-    const res = await api.uploadFile(file, dataset);
+    const initRes = await api.uploadFileWithProgress(file, dataset, ({ loaded, total, percent }) => {
+      const uiPct = Math.min(45, Math.round(percent * 0.45));
+      renderProgressAlert(alertBox, {
+        filename,
+        sizeText,
+        percent: uiPct,
+        phaseText: `Uploading file (${percent}%)`,
+        detailText: `${formatFileSize(loaded)} of ${formatFileSize(total)} transferred`,
+      });
+    });
+
+    if (initRes.session_id) {
+      window._sessionId = initRes.session_id;
+      state.sessionId = initRes.session_id;
+    }
+
+    let res = initRes;
+    if (initRes.job_id) {
+      renderProgressAlert(alertBox, {
+        filename,
+        sizeText,
+        percent: 50,
+        phaseText: ext === "csv" ? "Parsing & analyzing CSV" : "Inspecting Excel workbook",
+        detailText: "Processing on server...",
+      });
+      res = await api.pollUploadJob(initRes.job_id, (job) => {
+        const jobPct = job.progress ?? 50;
+        const scaledPct = Math.max(50, Math.min(100, Math.round(45 + jobPct * 0.55)));
+        const stageLabel =
+          job.stage === "analyzing"
+            ? "Analyzing dataset"
+            : job.stage === "inspecting"
+            ? "Inspecting worksheets"
+            : "Parsing dataset";
+        renderProgressAlert(alertBox, {
+          filename,
+          sizeText,
+          percent: scaledPct,
+          phaseText: stageLabel,
+          detailText: job.message || "",
+        });
+      });
+    }
+
     if (res.session_id) {
       window._sessionId = res.session_id;
       state.sessionId = res.session_id;
     }
 
     if (res.file_type === "excel") {
-      // Excel workbook with sheet list
-      container.querySelector("#excel-filename-label").textContent = res.filename;
-      container.querySelector("#excel-filesize-label").textContent = `Excel Workbook (${res.size_mb || '<1'} MB)`;
+      // Excel workbook with worksheet selection
+      const sheets = res.sheets || [];
+      container.querySelector("#excel-filename-label").textContent = res.filename || filename;
+      container.querySelector("#excel-filesize-label").textContent =
+        `Excel Workbook (${sizeText}) · ${sheets.length} worksheet${sheets.length === 1 ? "" : "s"} found`;
       const sheetSel = container.querySelector("#excel-sheet-select");
-      sheetSel.innerHTML = (res.sheets || []).map(s => `<option value="${escHtml(s)}">${escHtml(s)}</option>`).join("");
+      sheetSel.innerHTML = sheets.map(s => `<option value="${escHtml(s)}">${escHtml(s)}</option>`).join("");
       container.querySelector("#excel-sheet-card").classList.remove("hidden");
       container.querySelector("#dataset-ready-section").classList.add("hidden");
-      alertBox.innerHTML = `<div class="alert alert-success">✓ Excel file uploaded. Select a worksheet to load.</div>`;
+      alertBox.innerHTML = `<div class="alert alert-success">✓ Workbook '<strong>${escHtml(filename)}</strong>' (${escHtml(sizeText)}) uploaded (${sheets.length} sheet${sheets.length === 1 ? "" : "s"}). Select a worksheet below to load and analyze it.</div>`;
     } else {
-      // CSV file loaded
+      // CSV file loaded and analyzed
       state.datasetStates[dataset] = "uploaded";
       container.querySelector("#excel-sheet-card").classList.add("hidden");
       showDatasetReady(container, res, dataset);
-      alertBox.innerHTML = `<div class="alert alert-success">✓ File '${escHtml(filename)}' uploaded and parsed successfully.</div>`;
+      const rows = res.source_info?.rows ?? 0;
+      const cols = res.source_info?.cols ?? 0;
+      alertBox.innerHTML = `<div class="alert alert-success">✓ File '<strong>${escHtml(filename)}</strong>' (${escHtml(sizeText)}) loaded and analyzed (${rows.toLocaleString()} rows × ${cols} columns).</div>`;
     }
   } catch (e) {
-    alertBox.innerHTML = `<div class="alert alert-error">✗ Unable to load this file. ${escHtml(e.message)}</div>`;
+    alertBox.innerHTML = `<div class="alert alert-error">✗ Unable to load '<strong>${escHtml(filename)}</strong>' (${escHtml(sizeText)}): ${escHtml(e.message)}</div>`;
+  } finally {
+    container._uploadBusy = false;
+    if (dropzone) {
+      dropzone.style.pointerEvents = "";
+      dropzone.style.opacity = "";
+    }
   }
 }
 

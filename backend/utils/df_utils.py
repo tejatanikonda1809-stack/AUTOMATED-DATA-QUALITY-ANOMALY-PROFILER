@@ -1,4 +1,5 @@
 """DataFrame utility helpers and centralized missing value detection."""
+import math
 import pandas as pd
 import numpy as np
 import re
@@ -13,7 +14,10 @@ def _series_missing_mask(series: pd.Series) -> pd.Series:
     and standard null representations ('nan', 'null', 'none', '<na>', 'n/a', 'na').
     """
     mask = series.isna().copy()
-    if pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_bool_dtype(series):
+    if (
+        (pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_bool_dtype(series))
+        or pd.api.types.is_datetime64_any_dtype(series)
+    ):
         return mask
     s_str = series.fillna("").astype(str).str.strip().str.lower()
     return mask | s_str.isin(NULL_STRINGS)
@@ -31,13 +35,28 @@ def get_missing_mask(data: Union[pd.Series, pd.DataFrame]) -> Union[pd.Series, p
 
 
 def clean_numeric_series(series: pd.Series) -> pd.Series:
-    """Strip currency symbols ($) and commas from string series and return numeric float Series."""
+    """Strip currency symbols ($) and commas from string series and return finite numeric float Series."""
     if pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_bool_dtype(series):
-        return pd.to_numeric(series, errors="coerce")
+        num = pd.to_numeric(series, errors="coerce")
+        arr = num.to_numpy(dtype="float64", copy=False)
+        if np.isinf(arr).any():
+            num = num.astype("float64").copy()
+            num[np.isinf(num.to_numpy(dtype="float64"))] = np.nan
+        return num
     col_mask = get_missing_mask(series)
-    cleaned_str = series.fillna("").astype(str).str.replace(r"[$,]", "", regex=True).str.strip()
+    cleaned_str = (
+        series.fillna("")
+        .astype(str)
+        .str.replace("$", "", regex=False)
+        .str.replace(",", "", regex=False)
+        .str.strip()
+    )
     num = pd.to_numeric(cleaned_str, errors="coerce")
     num[col_mask] = np.nan
+    arr = num.to_numpy(dtype="float64", na_value=np.nan)
+    if np.isinf(arr).any():
+        # Guard alphanumeric IDs like '202342E123456' from overflowing pd.to_numeric into Infinity
+        num = num.mask(np.isinf(arr), np.nan)
     return num
 
 
@@ -45,10 +64,20 @@ def can_be_numeric(series: pd.Series) -> bool:
     """Check if a series is numeric or can be safely parsed as numeric (e.g. stripping currency symbols)."""
     if pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_bool_dtype(series):
         return True
+    if pd.api.types.is_datetime64_any_dtype(series) or pd.api.types.is_bool_dtype(series):
+        return False
     col_mask = get_missing_mask(series)
     non_null = series[~col_mask]
-    if len(non_null) == 0:
+    total_nn = len(non_null)
+    if total_nn == 0:
         return False
+    # Exact frequency-weighted check avoids scanning huge repetitive columns row-by-row
+    if total_nn > 500:
+        vc = non_null.value_counts(dropna=False)
+        if len(vc) <= total_nn * 0.5:
+            uniq_num = clean_numeric_series(pd.Series(vc.index))
+            valid_count = int(vc.to_numpy()[uniq_num.notna().to_numpy()].sum())
+            return (valid_count / total_nn) > 0.8
     num = clean_numeric_series(non_null)
     return float(num.notna().mean()) > 0.8
 
@@ -106,12 +135,15 @@ def df_to_records(df: pd.DataFrame, max_rows: int = 500, page: int = 0) -> dict:
             is_miss = mask_df.at[idx, col] if col in mask_df.columns else pd.isna(val)
             if is_miss:
                 rec[col] = None
+            elif isinstance(val, (bool, np.bool_)):
+                rec[col] = bool(val)
             elif isinstance(val, (np.integer,)):
                 rec[col] = int(val)
-            elif isinstance(val, (np.floating,)):
-                rec[col] = float(val)
+            elif isinstance(val, (float, np.floating)):
+                f = float(val)
+                rec[col] = f if math.isfinite(f) else None
             elif isinstance(val, (pd.Timestamp,)):
-                rec[col] = val.isoformat()
+                rec[col] = None if pd.isna(val) else val.isoformat()
             else:
                 rec[col] = str(val)
         records.append(rec)
@@ -133,17 +165,23 @@ def safe_numeric(series: pd.Series) -> pd.Series:
 
 
 def safe_json_val(val: Any) -> Any:
-    """Convert numpy/pandas types to Python native for JSON serialisation."""
-    if val is None or (isinstance(val, float) and np.isnan(val)):
+    """Convert numpy/pandas types to JSON-safe Python values (non-finite floats -> None)."""
+    if val is None or val is pd.NA:
         return None
+    if isinstance(val, (bool, np.bool_)):
+        return bool(val)
     if isinstance(val, (np.integer,)):
         return int(val)
-    if isinstance(val, (np.floating,)):
-        return float(val)
+    if isinstance(val, (float, np.floating)):
+        f = float(val)
+        return f if math.isfinite(f) else None
     if isinstance(val, (pd.Timestamp,)):
-        return val.isoformat()
-    if isinstance(val, (np.bool_,)):
-        return bool(val)
+        return None if pd.isna(val) else val.isoformat()
+    try:
+        if pd.isna(val):
+            return None
+    except (TypeError, ValueError):
+        pass
     return val
 
 
@@ -194,7 +232,10 @@ def get_semantic_type(series: pd.Series, col_name: str = "") -> str:
 
     # Check datetime parsing
     try:
-        dt = pd.to_datetime(non_null.head(30), errors="coerce")
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            dt = pd.to_datetime(non_null.head(30), errors="coerce")
         if float(dt.notna().mean()) > 0.8:
             return "DateTime"
     except Exception:
@@ -207,8 +248,56 @@ def get_semantic_type(series: pd.Series, col_name: str = "") -> str:
     return "String/Text"
 
 
+def fast_parse_datetime(series: pd.Series, require_all: bool = False):
+    """Fast vectorized datetime parser with ISO-8601 fast path and early non-date bailout.
+
+    Returns parsed datetime Series (preserving index), or None if early check guarantees
+    the threshold cannot be met (all non-null if require_all=True, else >0.4 on strided sample).
+    """
+    import warnings
+    n = len(series)
+    if n == 0:
+        return pd.to_datetime(series, errors="coerce")
+
+    def _parse_raw(s: pd.Series) -> pd.Series:
+        try:
+            iso = pd.to_datetime(s, format="ISO8601", errors="coerce")
+            if iso.notna().mean() >= 0.8:
+                return iso
+        except Exception:
+            pass
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            return pd.to_datetime(s, errors="coerce")
+
+    # Quick probe on small leading slice when 100% agreement is required
+    if require_all:
+        probe = series.head(25)
+        if _parse_raw(probe).isna().any():
+            return None
+
+    # Deduplicate repeating string categories before expensive elementwise dateutil calls
+    if n > 500:
+        uniques = pd.Series(series.unique())
+        if len(uniques) <= n * 0.5:
+            parsed_uniq = _parse_raw(uniques)
+            if require_all and parsed_uniq.isna().any():
+                return None
+            mapping = dict(zip(uniques, parsed_uniq))
+            return pd.to_datetime(series.map(mapping), errors="coerce")
+
+        # High-cardinality text column (e.g. Order_ID): strided check avoids 50k dateutil failures
+        step = max(1, n // 250)
+        strided = series.iloc[::step]
+        if float(_parse_raw(strided).notna().mean()) < 0.4:
+            return None
+
+    return _parse_raw(series)
+
+
 def detect_datetime_columns(df: pd.DataFrame) -> list[str]:
     """Return columns that are datetime or can be parsed as datetime."""
+    import warnings
     dt_cols = []
     for col in df.columns:
         if is_datetime_col(df[col]):
@@ -218,7 +307,9 @@ def detect_datetime_columns(df: pd.DataFrame) -> list[str]:
             mask = get_missing_mask(df[col])
             non_null = df[col][~mask].head(20)
             try:
-                parsed = pd.to_datetime(non_null, errors="coerce")
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", UserWarning)
+                    parsed = pd.to_datetime(non_null, errors="coerce")
                 if parsed.notna().mean() > 0.8:
                     dt_cols.append(col)
             except Exception:

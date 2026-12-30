@@ -6,7 +6,7 @@ export async function apiFetch(path, options = {}) {
   const defaultHeaders = { "Content-Type": "application/json" };
   if (sid) defaultHeaders["X-Session-Id"] = sid;
 
-  const timeoutMs = options.timeout ?? 20000;
+  const timeoutMs = options.timeout ?? 120000;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -57,14 +57,131 @@ export async function uploadFile(file, dataset = "single") {
   const fd = new FormData();
   fd.append("file", file);
   fd.append("dataset", dataset);
-  return apiFetch("/api/upload/file", { method: "POST", body: fd });
+  return apiFetch("/api/upload/file", { method: "POST", body: fd, timeout: 180000 });
+}
+
+export async function getUploadConfig() {
+  try {
+    return await apiFetch("/api/upload/config", { method: "GET", timeout: 10000 });
+  } catch {
+    return { max_upload_mb: 100, allowed_extensions: ["csv", "xlsx", "xls"] };
+  }
+}
+
+export function uploadFileWithProgress(file, dataset = "single", onUploadProgress = null) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `${API_BASE}/api/upload/file`, true);
+    if (window._sessionId) {
+      xhr.setRequestHeader("X-Session-Id", window._sessionId);
+    }
+    // Never abort large file transfers at 20s; let browser transfer complete naturally
+    xhr.timeout = 0;
+
+    if (xhr.upload && typeof onUploadProgress === "function") {
+      xhr.upload.onprogress = (evt) => {
+        if (evt.lengthComputable && evt.total > 0) {
+          const percent = Math.min(100, Math.round((evt.loaded / evt.total) * 100));
+          onUploadProgress({ loaded: evt.loaded, total: evt.total, percent });
+        }
+      };
+    }
+
+    xhr.onload = () => {
+      let data = null;
+      try {
+        data = xhr.responseText ? JSON.parse(xhr.responseText) : {};
+      } catch {
+        data = null;
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve(data || {});
+        return;
+      }
+      let errMsg = (data && data.error) || "";
+      if (!errMsg) {
+        if (xhr.status === 413) {
+          errMsg = "File is too large for server limits (HTTP 413). Maximum supported size is 100 MB.";
+        } else if (xhr.status >= 500) {
+          errMsg = `Server error (${xhr.status}) while receiving upload. Please check server logs or try a smaller workbook.`;
+        } else {
+          errMsg = `Upload failed (HTTP ${xhr.status}).`;
+        }
+      }
+      reject(new Error(errMsg));
+    };
+
+    xhr.onerror = () => {
+      reject(new Error("Network error while uploading file. Verify the CleanCore server is running and reachable."));
+    };
+    xhr.onabort = () => {
+      reject(new Error("File upload was cancelled."));
+    };
+
+    const fd = new FormData();
+    fd.append("file", file);
+    fd.append("dataset", dataset);
+    fd.append("async", "true");
+    xhr.send(fd);
+  });
 }
 
 export async function loadExcelSheet(sheet, dataset = "single") {
   return apiFetch("/api/upload/excel/load", {
     method: "POST",
     body: { session_id: window._sessionId, sheet, dataset },
+    timeout: 180000,
   });
+}
+
+export async function loadExcelSheetAsync(sheet, dataset = "single") {
+  return apiFetch("/api/upload/excel/load", {
+    method: "POST",
+    body: { session_id: window._sessionId, sheet, dataset, async: true },
+    timeout: 30000,
+  });
+}
+
+export async function getUploadStatus(jobId) {
+  return apiFetch(`/api/upload/status/${encodeURIComponent(jobId)}?_t=${Date.now()}`, {
+    method: "GET",
+    timeout: 15000,
+  });
+}
+
+export async function pollUploadJob(jobId, onProgress = null, { intervalMs = 350, maxWaitMs = 900000 } = {}) {
+  const startedAt = Date.now();
+  let transientErrors = 0;
+
+  while (Date.now() - startedAt < maxWaitMs) {
+    try {
+      const job = await getUploadStatus(jobId);
+      transientErrors = 0;
+      if (typeof onProgress === "function") {
+        onProgress(job);
+      }
+      if (job.status === "completed") {
+        return job.result || {};
+      }
+      if (job.status === "failed") {
+        throw new Error(job.error || job.message || "File processing failed.");
+      }
+    } catch (err) {
+      // Rethrow explicit server/job validation failures immediately; only retry transient network/poll drops
+      const msg = (err && err.message) || "";
+      const isFatalJobErr = !msg.includes("timed out") && !msg.includes("Failed to fetch") && !msg.includes("NetworkError");
+      if (isFatalJobErr && transientErrors === 0) {
+        // Distinguish HTTP 404 expired job vs actual failure
+        throw err;
+      }
+      transientErrors += 1;
+      if (transientErrors >= 4) {
+        throw new Error(`Lost connection while tracking processing status: ${msg}`);
+      }
+    }
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  throw new Error("Dataset processing took too long and exceeded the maximum client wait window (15 min).");
 }
 
 export async function analyze(dataset = "single") {

@@ -20,6 +20,7 @@ PLACEHOLDERS = {
 
 # Numeric sentinel values often used in legacy systems or error logs
 NUMERIC_SENTINELS = {-999, -9999, -99999, 99999, 999999, 9999999}
+_MAX_ROW_DETAILS = 500
 
 
 def analyze_suspicious(df: pd.DataFrame, kept_cells: set = None) -> dict:
@@ -81,7 +82,7 @@ def _numeric_suspicious(series: pd.Series, col: str, kept: set = None) -> list:
 
     if len(all_numeric_flagged) > 0:
         row_details = []
-        for idx in all_numeric_flagged:
+        for idx in all_numeric_flagged[:_MAX_ROW_DETAILS]:
             val = float(num_series.loc[idx])
             is_sentinel = val in NUMERIC_SENTINELS
             reason = (
@@ -132,7 +133,7 @@ def _text_suspicious(series: pd.Series, col: str, kept: set = None) -> list:
     if len(ph_indices) > 0:
         ph_vals = non_null.loc[ph_indices]
         row_details = []
-        for idx in ph_indices:
+        for idx in ph_indices[:_MAX_ROW_DETAILS]:
             orig = str(non_null.loc[idx])
             row_details.append({
                 "row": idx,
@@ -174,14 +175,15 @@ def _text_suspicious(series: pd.Series, col: str, kept: set = None) -> list:
                     num_val = int(v_str)
                     if num_val in NUMERIC_SENTINELS:
                         corrupt_indices.append(int(idx))
-                        row_details_corrupt.append({
-                            "row": int(idx),
-                            "column": col,
-                            "original_value": v_str,
-                            "reason": f"Numeric sentinel value '{v_str}' in text category column",
-                            "severity": "high",
-                            "category_type": "invalid",
-                        })
+                        if len(row_details_corrupt) < _MAX_ROW_DETAILS:
+                            row_details_corrupt.append({
+                                "row": int(idx),
+                                "column": col,
+                                "original_value": v_str,
+                                "reason": f"Numeric sentinel value '{v_str}' in text category column",
+                                "severity": "high",
+                                "category_type": "invalid",
+                            })
                         continue
                 except (ValueError, TypeError):
                     pass
@@ -189,14 +191,15 @@ def _text_suspicious(series: pd.Series, col: str, kept: set = None) -> list:
                 # Check for corrupt non-alphanumeric punctuation junk (e.g. "###", "!!!", "***")
                 if len(v_str) >= 2 and re.match(r"^[^a-zA-Z0-9\s]+$", v_str) and v_str not in {"-", "--", "/", "&", "+"}:
                     corrupt_indices.append(int(idx))
-                    row_details_corrupt.append({
-                        "row": int(idx),
-                        "column": col,
-                        "original_value": v_str,
-                        "reason": f"Corrupt or symbol-only value '{v_str}' in category column",
-                        "severity": "high",
-                        "category_type": "invalid",
-                    })
+                    if len(row_details_corrupt) < _MAX_ROW_DETAILS:
+                        row_details_corrupt.append({
+                            "row": int(idx),
+                            "column": col,
+                            "original_value": v_str,
+                            "reason": f"Corrupt or symbol-only value '{v_str}' in category column",
+                            "severity": "high",
+                            "category_type": "invalid",
+                        })
 
             if corrupt_indices:
                 corrupt_vals = non_null.loc[corrupt_indices]
@@ -266,14 +269,15 @@ def _text_suspicious(series: pd.Series, col: str, kept: set = None) -> list:
                         ]
                         for r_idx in var_indices_ws:
                             whitespace_indices.append(r_idx)
-                            whitespace_details.append({
-                                "row": r_idx,
-                                "column": col,
-                                "original_value": var,
-                                "reason": f"Whitespace inconsistency: value contains leading/trailing spaces (canonical: '{canonical}')",
-                                "severity": "low",
-                                "category_type": "inconsistency",
-                            })
+                            if len(whitespace_details) < _MAX_ROW_DETAILS:
+                                whitespace_details.append({
+                                    "row": r_idx,
+                                    "column": col,
+                                    "original_value": var,
+                                    "reason": f"Whitespace inconsistency: value contains leading/trailing spaces (canonical: '{canonical}')",
+                                    "severity": "low",
+                                    "category_type": "inconsistency",
+                                })
 
                     # Check for casing variant deviating from canonical
                     if var.strip() != canonical.strip() and var.strip().lower() == canonical.strip().lower():
@@ -283,14 +287,15 @@ def _text_suspicious(series: pd.Series, col: str, kept: set = None) -> list:
                         ]
                         for r_idx in deviant_indices:
                             casing_indices.append(r_idx)
-                            casing_details.append({
-                                "row": r_idx,
-                                "column": col,
-                                "original_value": var,
-                                "reason": f"Potential casing inconsistency: '{var}' deviating from dominant canonical category '{canonical}' ({canonical_count} occurrences)",
-                                "severity": "low",
-                                "category_type": "inconsistency",
-                            })
+                            if len(casing_details) < _MAX_ROW_DETAILS:
+                                casing_details.append({
+                                    "row": r_idx,
+                                    "column": col,
+                                    "original_value": var,
+                                    "reason": f"Potential casing inconsistency: '{var}' deviating from dominant canonical category '{canonical}' ({canonical_count} occurrences)",
+                                    "severity": "low",
+                                    "category_type": "inconsistency",
+                                })
                         casing_variants_reported.append(f"'{var}' (vs canonical '{canonical}')")
 
         if casing_indices:
@@ -342,7 +347,7 @@ def _text_suspicious(series: pd.Series, col: str, kept: set = None) -> list:
                     "severity": "low",
                     "category_type": "anomaly",
                 }
-                for idx in long_indices
+                for idx in long_indices[:_MAX_ROW_DETAILS]
             ]
             issues.append({
                 "type": "UNUSUALLY_LONG_TEXT",

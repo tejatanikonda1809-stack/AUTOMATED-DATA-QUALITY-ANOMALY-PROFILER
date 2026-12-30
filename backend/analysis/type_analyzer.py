@@ -1,7 +1,16 @@
 """Data type analysis and inconsistency detection."""
 import pandas as pd
 import numpy as np
-from backend.utils.df_utils import is_numeric_col, is_categorical_col, is_datetime_col, get_missing_mask, round_half_up, clean_numeric_series
+from backend.utils.df_utils import is_numeric_col, is_categorical_col, is_datetime_col, get_missing_mask, round_half_up, clean_numeric_series, fast_parse_datetime
+
+
+def _non_integer_float_mask(series: pd.Series) -> pd.Series:
+    """Return boolean mask of finite non-null numeric entries with a non-zero fractional part."""
+    arr = pd.to_numeric(series, errors="coerce").to_numpy(dtype="float64", na_value=np.nan)
+    finite = np.isfinite(arr)
+    dec = np.zeros(len(arr), dtype=bool)
+    dec[finite] = np.abs(arr[finite] - np.round(arr[finite])) > 1e-9
+    return pd.Series(dec, index=series.index)
 
 
 def analyze_types(df: pd.DataFrame, kept_cells: set = None) -> dict:
@@ -23,9 +32,10 @@ def analyze_types(df: pd.DataFrame, kept_cells: set = None) -> dict:
 
         # Float in mostly integer column (e.g. integer column with a few float values)
         if pd.api.types.is_float_dtype(series) or (pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_integer_dtype(series)):
-            floats = pd.to_numeric(non_null, errors="coerce").dropna()
+            floats = pd.to_numeric(non_null, errors="coerce")
+            floats = floats[np.isfinite(floats.to_numpy(dtype="float64", na_value=np.nan))]
             if len(floats) >= 3:
-                has_dec = floats.apply(lambda v: abs(float(v) - round(float(v))) > 1e-9)
+                has_dec = _non_integer_float_mask(floats)
                 dec_indices = [int(i) for i in floats[has_dec].index.tolist()]
                 active_dec_indices = [i for i in dec_indices if (i, col) not in kept]
                 whole_count = len(floats) - len(dec_indices)
@@ -43,16 +53,15 @@ def analyze_types(df: pd.DataFrame, kept_cells: set = None) -> dict:
 
         # Numeric stored as object / text
         if not pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_datetime64_any_dtype(series):
-            from backend.utils.df_utils import clean_numeric_series
             cleaned_s = clean_numeric_series(non_null)
             num_coerced = pd.to_numeric(cleaned_s, errors="coerce")
             num_success = num_coerced.notna().mean()
             if num_success > 0.7:
                 has_missing = bool(get_missing_mask(series).any())
                 valid_nums = num_coerced.dropna()
-                has_dec = valid_nums.apply(lambda v: abs(float(v) - round(float(v))) > 1e-9)
+                has_dec = _non_integer_float_mask(valid_nums)
                 decimal_count = int(has_dec.sum())
-                
+
                 # Propose float64 if significant decimal values exist; else Int64 if blanks/NaN, else int64
                 if decimal_count > 0 and (decimal_count / max(1, len(valid_nums)) > 0.3):
                     proposed_type = "float64"
@@ -61,11 +70,11 @@ def analyze_types(df: pd.DataFrame, kept_cells: set = None) -> dict:
 
                 # 1. Unconvertible rows: non-null values that cannot be parsed as numbers
                 unconvertible_indices = [int(i) for i in non_null[num_coerced.isna()].index.tolist() if (int(i), col) not in kept]
-                
+
                 # 2. Decimal rounding rows if integer target
                 rounding_indices = []
                 if proposed_type in ("int64", "Int64"):
-                    dec_mask = num_coerced.notna() & num_coerced.apply(lambda v: pd.notna(v) and abs(float(v) - round(float(v))) > 1e-9)
+                    dec_mask = _non_integer_float_mask(num_coerced)
                     rounding_indices = [int(i) for i in non_null[dec_mask].index.tolist() if (int(i), col) not in kept]
 
                 # Value-level problem indices: unconvertible first, then rounding
@@ -100,30 +109,31 @@ def analyze_types(df: pd.DataFrame, kept_cells: set = None) -> dict:
                 })
 
         # Date stored as object / text
-        if not pd.api.types.is_datetime64_any_dtype(series) and not pd.api.types.is_numeric_dtype(series):
+        if not pd.api.types.is_datetime64_any_dtype(series) and not pd.api.types.is_numeric_dtype(series) and not col_issues:
             try:
-                dt_coerced = pd.to_datetime(non_null, errors="coerce")
-                dt_success = dt_coerced.notna().mean()
-                if dt_success > 0.8 and not col_issues:
-                    unconv_indices = [int(i) for i in non_null[dt_coerced.isna()].index.tolist() if (int(i), col) not in kept]
-                    clean_count = int(dt_coerced.notna().sum())
-                    unconv_count = len(unconv_indices)
-                    if unconv_count > 0:
-                        desc = f"Column '{col}': {unconv_count} value{'s' if unconv_count != 1 else ''} cannot convert to date; column stored as text."
-                    else:
-                        desc = f"Column '{col}' is stored as text. All {clean_count} values convert cleanly to date."
-                    col_issues.append({
-                        "type": "DATETIME_AS_TEXT",
-                        "column": col,
-                        "description": desc,
-                        "convertible_count": clean_count,
-                        "clean_count": clean_count,
-                        "non_convertible_count": unconv_count,
-                        "affected_indices": unconv_indices,
-                        "unconvertible_indices": unconv_indices,
-                        "proposed_type": "datetime64",
-                        "severity": "high" if unconv_count > 0 else "medium",
-                    })
+                dt_coerced = fast_parse_datetime(non_null, require_all=False)
+                if dt_coerced is not None:
+                    dt_success = dt_coerced.notna().mean()
+                    if dt_success > 0.8:
+                        unconv_indices = [int(i) for i in non_null[dt_coerced.isna()].index.tolist() if (int(i), col) not in kept]
+                        clean_count = int(dt_coerced.notna().sum())
+                        unconv_count = len(unconv_indices)
+                        if unconv_count > 0:
+                            desc = f"Column '{col}': {unconv_count} value{'s' if unconv_count != 1 else ''} cannot convert to date; column stored as text."
+                        else:
+                            desc = f"Column '{col}' is stored as text. All {clean_count} values convert cleanly to date."
+                        col_issues.append({
+                            "type": "DATETIME_AS_TEXT",
+                            "column": col,
+                            "description": desc,
+                            "convertible_count": clean_count,
+                            "clean_count": clean_count,
+                            "non_convertible_count": unconv_count,
+                            "affected_indices": unconv_indices,
+                            "unconvertible_indices": unconv_indices,
+                            "proposed_type": "datetime64",
+                            "severity": "high" if unconv_count > 0 else "medium",
+                        })
             except Exception:
                 pass
 
@@ -218,7 +228,6 @@ def preview_type_conversion(df: pd.DataFrame, col: str, target_type: str) -> dic
                 is_safe = (len(failed) == 0)
             elif current_category == "text":
                 conversion_code = "text_to_float"
-                from backend.utils.df_utils import clean_numeric_series
                 cleaned_s = clean_numeric_series(series)
                 coerced = pd.to_numeric(cleaned_s, errors="coerce")
                 failed = series[coerced.isna() & series.notna()]
@@ -235,26 +244,27 @@ def preview_type_conversion(df: pd.DataFrame, col: str, target_type: str) -> dic
             if current_category == "float":
                 conversion_code = "float_to_int"
                 floats = pd.to_numeric(series, errors="coerce")
-                has_dec = floats.dropna().apply(lambda v: abs(float(v) - round(float(v))) > 1e-9)
+                floats_nn = floats.dropna()
+                has_dec = _non_integer_float_mask(floats_nn)
                 decimal_loss_count = int(has_dec.sum())
                 decimal_loss_examples = [
-                    f"'{floats.loc[idx]}' (row {int(idx) + 1 if isinstance(idx, (int, np.integer)) else idx})"
-                    for idx in floats.dropna()[has_dec].head(5).index
+                    f"'{floats_nn.loc[idx]}' (row {int(idx) + 1 if isinstance(idx, (int, np.integer)) else idx})"
+                    for idx in floats_nn[has_dec].head(5).index
                 ]
                 converted = floats.apply(round_half_up).astype("Int64")
                 failed = series[converted.isna() & series.notna()]
                 is_safe = (len(failed) == 0 and decimal_loss_count == 0)
             elif current_category == "text":
                 conversion_code = "text_to_int"
-                from backend.utils.df_utils import clean_numeric_series
                 cleaned_s = clean_numeric_series(series)
                 coerced = pd.to_numeric(cleaned_s, errors="coerce")
                 failed = series[coerced.isna() & series.notna()]
-                has_dec = coerced.dropna().apply(lambda v: abs(float(v) - round(float(v))) > 1e-9)
+                coerced_nn = coerced.dropna()
+                has_dec = _non_integer_float_mask(coerced_nn)
                 decimal_loss_count = int(has_dec.sum())
                 decimal_loss_examples = [
                     f"'{series.loc[idx]}' (row {int(idx) + 1 if isinstance(idx, (int, np.integer)) else idx})"
-                    for idx in coerced.dropna()[has_dec].head(5).index
+                    for idx in coerced_nn[has_dec].head(5).index
                 ]
                 converted = coerced.apply(round_half_up).astype("Int64")
                 is_safe = (len(failed) == 0 and decimal_loss_count == 0)
