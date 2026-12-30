@@ -1,6 +1,73 @@
 /* api.js — Backend API client (CSV & Excel only) */
 const API_BASE = "";
 
+const _stateCache = new Map();
+const _stateInFlight = new Map();
+const _analysisCache = new Map();
+const _analysisInFlight = new Map();
+
+function _cacheKey(dataset = "single") {
+  const ds = dataset === "reference" ? "ref" : (dataset === "current" ? "cur" : (dataset || "single"));
+  return `${window._sessionId || "none"}::${ds}`;
+}
+
+export function invalidateDatasetCache(dataset = null) {
+  if (!dataset) {
+    _stateCache.clear();
+    _stateInFlight.clear();
+    _analysisCache.clear();
+    _analysisInFlight.clear();
+    return;
+  }
+  const k = _cacheKey(dataset);
+  _stateCache.delete(k);
+  _stateInFlight.delete(k);
+  _analysisCache.delete(k);
+  _analysisInFlight.delete(k);
+}
+
+export function setCachedAnalysis(dataset = "single", payload = null) {
+  if (payload && payload.analysis) {
+    _analysisCache.set(_cacheKey(dataset), payload);
+  }
+}
+
+function _buildHttpError(status, serverMsg = "", path = "") {
+  if (status === 413) {
+    const err = new Error(
+      serverMsg || "This dataset is too large for this server. Please use a smaller file or the local version."
+    );
+    err.status = 413;
+    err.code = "DATASET_TOO_LARGE";
+    err.isTooLarge = true;
+    return err;
+  }
+  if (status === 502 || status === 503 || status === 504 || status === 0) {
+    const err = new Error("The server is busy or restarting. Please retry in a minute.");
+    err.status = status || 503;
+    err.isRetryable = true;
+    return err;
+  }
+  if (status === 404 && !path.includes("/upload/status/")) {
+    const low = String(serverMsg || "").toLowerCase();
+    if (
+      low.includes("session not found") ||
+      low.includes("no dataset") ||
+      low.includes("dataset not found") ||
+      low.includes("upload a dataset")
+    ) {
+      invalidateDatasetCache();
+      const err = new Error("No dataset loaded. Please upload a dataset again.");
+      err.status = 404;
+      err.isSessionLost = true;
+      return err;
+    }
+  }
+  const err = new Error(serverMsg || `HTTP ${status}`);
+  err.status = status;
+  return err;
+}
+
 export async function apiFetch(path, options = {}) {
   const sid = window._sessionId;
   const defaultHeaders = { "Content-Type": "application/json" };
@@ -9,6 +76,16 @@ export async function apiFetch(path, options = {}) {
   const timeoutMs = options.timeout ?? 120000;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  let datasetHint = "single";
+  if (options.body && typeof options.body === "string") {
+    try {
+      const parsed = JSON.parse(options.body);
+      if (parsed && parsed.dataset) datasetHint = parsed.dataset;
+    } catch {}
+  } else if (options.body && typeof options.body === "object" && !(options.body instanceof FormData)) {
+    if (options.body.dataset) datasetHint = options.body.dataset;
+  }
 
   const opts = {
     headers: defaultHeaders,
@@ -22,6 +99,9 @@ export async function apiFetch(path, options = {}) {
     opts.body = JSON.stringify(options.body);
   }
   if (options.body instanceof FormData) {
+    if (options.body.get && options.body.get("dataset")) {
+      datasetHint = options.body.get("dataset");
+    }
     delete opts.headers["Content-Type"];
   }
 
@@ -29,21 +109,45 @@ export async function apiFetch(path, options = {}) {
     const res = await fetch(API_BASE + path, opts);
     clearTimeout(timer);
     if (!res.ok) {
-      let errMsg = `HTTP ${res.status}`;
+      let errMsg = "";
       try {
         const j = await res.json();
-        errMsg = j.error || errMsg;
+        errMsg = j.error || j.message || "";
       } catch {}
-      throw new Error(errMsg);
+      throw _buildHttpError(res.status, errMsg, path);
     }
     const ct = res.headers.get("content-type") || "";
-    if (ct.includes("application/json")) return res.json();
+    if (ct.includes("application/json")) {
+      const data = await res.json();
+      if (path === "/api/session/new") {
+        invalidateDatasetCache();
+      } else if (
+        path.startsWith("/api/clean/") ||
+        path.startsWith("/api/upload/") ||
+        path === "/api/analyze" ||
+        path === "/api/compare/run"
+      ) {
+        if (!path.startsWith("/api/upload/status/") && !path.startsWith("/api/upload/config")) {
+          invalidateDatasetCache(datasetHint);
+          if (data && data.analysis && (path === "/api/analyze" || path.startsWith("/api/clean/"))) {
+            setCachedAnalysis(datasetHint, { analysis: data.analysis });
+          }
+        }
+      }
+      return data;
+    }
     if (ct.includes("text/html") || ct.includes("text/csv")) return res.text();
     return res.blob();
   } catch (err) {
     clearTimeout(timer);
-    if (err.name === "AbortError") {
-      throw new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s. Please check your connection or try again.`);
+    if (err && (err.status !== undefined || err.isTooLarge || err.isRetryable || err.isSessionLost)) {
+      throw err;
+    }
+    if (err && err.name === "AbortError") {
+      throw _buildHttpError(504, "", path);
+    }
+    if (err && err.name === "TypeError") {
+      throw _buildHttpError(0, "", path);
     }
     throw err;
   }
@@ -64,7 +168,7 @@ export async function getUploadConfig() {
   try {
     return await apiFetch("/api/upload/config", { method: "GET", timeout: 10000 });
   } catch {
-    return { max_upload_mb: 100, allowed_extensions: ["csv", "xlsx", "xls"] };
+    return { max_upload_mb: 50, allowed_extensions: ["csv", "xlsx", "xls"] };
   }
 }
 
@@ -95,24 +199,26 @@ export function uploadFileWithProgress(file, dataset = "single", onUploadProgres
         data = null;
       }
       if (xhr.status >= 200 && xhr.status < 300) {
+        invalidateDatasetCache(dataset);
         resolve(data || {});
         return;
       }
-      let errMsg = (data && data.error) || "";
-      if (!errMsg) {
-        if (xhr.status === 413) {
-          errMsg = "File is too large for server limits (HTTP 413). Maximum supported size is 100 MB.";
-        } else if (xhr.status >= 500) {
-          errMsg = `Server error (${xhr.status}) while receiving upload. Please check server logs or try a smaller workbook.`;
-        } else {
-          errMsg = `Upload failed (HTTP ${xhr.status}).`;
-        }
+      const serverMsg = (data && (data.error || data.message)) || "";
+      if (xhr.status === 413) {
+        reject(_buildHttpError(413, serverMsg, "/api/upload/file"));
+        return;
       }
-      reject(new Error(errMsg));
+      if (xhr.status === 502 || xhr.status === 503 || xhr.status === 504 || xhr.status === 0) {
+        reject(_buildHttpError(xhr.status, "", "/api/upload/file"));
+        return;
+      }
+      const err = new Error(serverMsg || `Upload failed (HTTP ${xhr.status}).`);
+      err.status = xhr.status;
+      reject(err);
     };
 
     xhr.onerror = () => {
-      reject(new Error("Network error while uploading file. Verify the CleanCore server is running and reachable."));
+      reject(_buildHttpError(0, "", "/api/upload/file"));
     };
     xhr.onabort = () => {
       reject(new Error("File upload was cancelled."));
@@ -149,7 +255,7 @@ export async function getUploadStatus(jobId) {
   });
 }
 
-export async function pollUploadJob(jobId, onProgress = null, { intervalMs = 350, maxWaitMs = 900000 } = {}) {
+export async function pollUploadJob(jobId, onProgress = null, { intervalMs = 600, maxWaitMs = 900000 } = {}) {
   const startedAt = Date.now();
   let transientErrors = 0;
 
@@ -161,27 +267,34 @@ export async function pollUploadJob(jobId, onProgress = null, { intervalMs = 350
         onProgress(job);
       }
       if (job.status === "completed") {
+        if (job.dataset) invalidateDatasetCache(job.dataset);
         return job.result || {};
       }
       if (job.status === "failed") {
-        throw new Error(job.error || job.message || "File processing failed.");
+        const sc = job.status_code || 400;
+        if (sc === 413) {
+          throw _buildHttpError(413, job.error || job.message, "/api/upload/status");
+        }
+        const err = new Error(job.error || job.message || "File processing failed.");
+        err.status = sc;
+        throw err;
       }
     } catch (err) {
-      // Rethrow explicit server/job validation failures immediately; only retry transient network/poll drops
-      const msg = (err && err.message) || "";
-      const isFatalJobErr = !msg.includes("timed out") && !msg.includes("Failed to fetch") && !msg.includes("NetworkError");
-      if (isFatalJobErr && transientErrors === 0) {
-        // Distinguish HTTP 404 expired job vs actual failure
+      if (err && (err.isTooLarge || err.status === 413)) {
+        throw err;
+      }
+      const isRetryable = Boolean(err && err.isRetryable);
+      if (!isRetryable) {
         throw err;
       }
       transientErrors += 1;
-      if (transientErrors >= 4) {
-        throw new Error(`Lost connection while tracking processing status: ${msg}`);
+      if (transientErrors >= 3) {
+        throw _buildHttpError(503, "", "/api/upload/status");
       }
     }
     await new Promise((r) => setTimeout(r, intervalMs));
   }
-  throw new Error("Dataset processing took too long and exceeded the maximum client wait window (15 min).");
+  throw _buildHttpError(504, "", "/api/upload/status");
 }
 
 export async function analyze(dataset = "single") {
@@ -191,8 +304,24 @@ export async function analyze(dataset = "single") {
   });
 }
 
-export async function getAnalysis(dataset = "single") {
-  return apiFetch(`/api/analysis/result?session_id=${window._sessionId}&dataset=${dataset}&_t=${Date.now()}`);
+export async function getAnalysis(dataset = "single", opts = {}) {
+  const k = _cacheKey(dataset);
+  if (!opts.force && _analysisCache.has(k)) {
+    return _analysisCache.get(k);
+  }
+  if (_analysisInFlight.has(k)) {
+    return _analysisInFlight.get(k);
+  }
+  const p = apiFetch(`/api/analysis/result?session_id=${window._sessionId}&dataset=${encodeURIComponent(dataset)}`)
+    .then((res) => {
+      _analysisCache.set(k, res);
+      return res;
+    })
+    .finally(() => {
+      _analysisInFlight.delete(k);
+    });
+  _analysisInFlight.set(k, p);
+  return p;
 }
 
 export async function getDatasetPreview(dataset = "single", { page = 0, pageSize = 50, search = "", sortCol = "", sortAsc = true, which = "working" } = {}) {
@@ -203,15 +332,42 @@ export async function getDatasetPreview(dataset = "single", { page = 0, pageSize
   return apiFetch(`/api/dataset/preview?${params}`);
 }
 
-export async function getAffectedRows(dataset, indices) {
+export async function getAffectedRows(dataset, indicesOrOpts, opts = {}) {
+  const body = { session_id: window._sessionId, dataset };
+  if (Array.isArray(indicesOrOpts)) {
+    body.indices = indicesOrOpts;
+    Object.assign(body, opts);
+  } else if (indicesOrOpts && typeof indicesOrOpts === "object") {
+    Object.assign(body, indicesOrOpts);
+  } else {
+    body.indices = [];
+  }
   return apiFetch("/api/dataset/affected-rows", {
     method: "POST",
-    body: { session_id: window._sessionId, dataset, indices },
+    body,
   });
 }
 
-export async function getDatasetState(dataset = "single") {
-  return apiFetch(`/api/dataset/state?session_id=${window._sessionId}&dataset=${dataset}&_t=${Date.now()}`);
+export async function getDatasetState(dataset = "single", opts = {}) {
+  const k = _cacheKey(dataset);
+  if (!opts.force && _stateCache.has(k)) {
+    return _stateCache.get(k);
+  }
+  if (_stateInFlight.has(k)) {
+    return _stateInFlight.get(k);
+  }
+  const p = apiFetch(`/api/dataset/state?session_id=${window._sessionId}&dataset=${encodeURIComponent(dataset)}`)
+    .then((st) => {
+      if (st && st.state && st.state !== "empty") {
+        _stateCache.set(k, st);
+      }
+      return st;
+    })
+    .finally(() => {
+      _stateInFlight.delete(k);
+    });
+  _stateInFlight.set(k, p);
+  return p;
 }
 
 // Cleaning
@@ -222,10 +378,16 @@ export async function editCell(dataset, rowIndex, column, newValue) {
   });
 }
 
-export async function deleteRows(dataset, rowIndices) {
+export async function deleteRows(dataset, rowIndicesOrOpts) {
+  const body = { session_id: window._sessionId, dataset };
+  if (Array.isArray(rowIndicesOrOpts)) {
+    body.row_indices = rowIndicesOrOpts;
+  } else if (rowIndicesOrOpts && typeof rowIndicesOrOpts === "object") {
+    Object.assign(body, rowIndicesOrOpts);
+  }
   return apiFetch("/api/clean/delete-rows", {
     method: "POST",
-    body: { session_id: window._sessionId, dataset, row_indices: rowIndices },
+    body,
   });
 }
 

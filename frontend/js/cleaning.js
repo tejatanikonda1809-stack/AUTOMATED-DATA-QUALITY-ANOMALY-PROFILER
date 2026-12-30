@@ -1,6 +1,6 @@
 /* cleaning.js — Cleaning Studio and Change History */
 import * as api from "./api.js";
-import { navigate, showAlert, showModal, closeModal, escHtml, renderNoDatasetState, updateTopbar } from "./app.js";
+import { navigate, showAlert, showModal, closeModal, escHtml, renderNoDatasetState, renderErrorWithRetry, updateTopbar } from "./app.js";
 
 let currentPage = 0;
 let currentSearch = "";
@@ -30,18 +30,7 @@ export async function renderCleaning(container, dataset, opts = {}) {
       return;
     }
   } catch (err) {
-    container.innerHTML = `
-      <div class="card">
-        <div class="empty-state" style="padding:3rem 1.5rem">
-          <div style="font-size:2.5rem; margin-bottom:0.75rem">⚠️</div>
-          <div class="empty-title" style="color:var(--danger)">Failed to initialize Cleaning Studio</div>
-          <div class="empty-sub" style="margin-bottom:1.25rem; color:var(--ink-faint)">${escHtml(err.message)}</div>
-          <button class="btn btn-primary" id="btn-retry-cleaning-init">🔄 Retry</button>
-        </div>
-      </div>
-    `;
-    const btn = container.querySelector("#btn-retry-cleaning-init");
-    if (btn) btn.onclick = () => renderCleaning(container, dataset, opts);
+    renderErrorWithRetry(container, err, () => renderCleaning(container, dataset, opts), dataset);
     return;
   }
 
@@ -2493,8 +2482,8 @@ export async function renderHistory(container, dataset) {
       renderNoDatasetState(container, "Change History", dataset);
       return;
     }
-  } catch {
-    renderNoDatasetState(container, "Change History", dataset);
+  } catch (e) {
+    renderErrorWithRetry(container, e, () => renderHistory(container, dataset), dataset);
     return;
   }
 

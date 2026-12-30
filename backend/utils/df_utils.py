@@ -19,6 +19,9 @@ def _series_missing_mask(series: pd.Series) -> pd.Series:
         or pd.api.types.is_datetime64_any_dtype(series)
     ):
         return mask
+    if isinstance(series.dtype, pd.CategoricalDtype):
+        bad_cats = [c for c in series.cat.categories if str(c).strip().lower() in NULL_STRINGS]
+        return mask | series.isin(bad_cats) if bad_cats else mask
     s_str = series.fillna("").astype(str).str.strip().str.lower()
     return mask | s_str.isin(NULL_STRINGS)
 
@@ -44,8 +47,9 @@ def clean_numeric_series(series: pd.Series) -> pd.Series:
             num[np.isinf(num.to_numpy(dtype="float64"))] = np.nan
         return num
     col_mask = get_missing_mask(series)
+    base_series = series.astype(object) if isinstance(series.dtype, pd.CategoricalDtype) else series
     cleaned_str = (
-        series.fillna("")
+        base_series.fillna("")
         .astype(str)
         .str.replace("$", "", regex=False)
         .str.replace(",", "", regex=False)
@@ -315,4 +319,57 @@ def detect_datetime_columns(df: pd.DataFrame) -> list[str]:
             except Exception:
                 pass
     return dt_cols
+
+
+def optimize_dataframe_dtypes(df: pd.DataFrame) -> pd.DataFrame:
+    """Safely reduce DataFrame memory footprint without altering values or detection semantics.
+
+    - Downcasts standard and nullable integers losslessly.
+    - Downcasts float64 -> float32 ONLY when every finite value survives round-trip identically.
+    - Converts low-cardinality text columns to 'category' only when doing so shrinks memory usage.
+    """
+    if df is None or len(df) == 0:
+        return df
+
+    n_rows = len(df)
+    for col in df.columns:
+        s = df[col]
+        if pd.api.types.is_bool_dtype(s) or pd.api.types.is_datetime64_any_dtype(s):
+            continue
+        if isinstance(s.dtype, pd.CategoricalDtype):
+            continue
+
+        if pd.api.types.is_integer_dtype(s):
+            if isinstance(s.dtype, pd.api.types.pandas_dtype("Int64").__class__):
+                df[col] = pd.to_numeric(s, downcast="integer")
+            else:
+                df[col] = pd.to_numeric(s, downcast="integer")
+            continue
+
+        if pd.api.types.is_float_dtype(s) and s.dtype != np.dtype("float32"):
+            try:
+                vals = s.to_numpy(dtype="float64", na_value=np.nan)
+                fin = np.isfinite(vals)
+                if not fin.any():
+                    df[col] = s.astype("float32")
+                else:
+                    fin_vals = vals[fin]
+                    vals32 = fin_vals.astype("float32")
+                    if np.array_equal(vals32.astype("float64"), fin_vals):
+                        df[col] = s.astype("float32")
+            except Exception:
+                pass
+            continue
+
+        if (pd.api.types.is_object_dtype(s) or pd.api.types.is_string_dtype(s)) and n_rows >= 20:
+            try:
+                nunq = int(s.nunique(dropna=True))
+                if 0 < nunq <= min(5000, int(n_rows * 0.5)):
+                    cat = s.astype("category")
+                    if cat.memory_usage(deep=True) < s.memory_usage(deep=True):
+                        df[col] = cat
+            except Exception:
+                pass
+
+    return df
 

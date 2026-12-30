@@ -1,4 +1,5 @@
 """Safe, memory-efficient file reading for CSV and Excel uploads."""
+import gc
 import io
 import os
 import zipfile
@@ -14,6 +15,7 @@ from backend.utils.df_utils import (
     fast_parse_datetime,
     NULL_STRINGS,
 )
+from backend.utils.validators import DatasetTooLargeError
 
 _SAMPLE_BYTES = 65536
 
@@ -42,25 +44,57 @@ def _candidate_encodings(sample: bytes) -> list[str]:
     return ordered
 
 
-def _finalize_read_csv(read_fn) -> pd.DataFrame:
-    df = read_fn()
-    return _post_process(df)
+def validate_dataset_limits(df: pd.DataFrame, max_cells: int | None = None, max_memory_mb: float | None = None) -> dict:
+    """Validate row*col cell count and deep DataFrame memory usage; return measured stats."""
+    rows = len(df)
+    cols = len(df.columns)
+    cells = rows * cols
+    mem_bytes = int(df.memory_usage(deep=True).sum()) if rows > 0 and cols > 0 else 0
+    mem_mb = round(mem_bytes / (1024 * 1024), 2)
+
+    if max_cells is not None and cells > max_cells:
+        del df
+        gc.collect()
+        raise DatasetTooLargeError()
+
+    if max_memory_mb is not None and mem_bytes > max_memory_mb * 1024 * 1024:
+        del df
+        gc.collect()
+        raise DatasetTooLargeError()
+
+    return {"rows": rows, "cols": cols, "cells": cells, "memory_mb": mem_mb}
 
 
-def read_csv_path(filepath: str) -> pd.DataFrame:
-    """Read a CSV file directly from disk without loading the full file twice in RAM."""
-    if not os.path.exists(filepath) or os.path.getsize(filepath) == 0:
-        raise ValueError("The uploaded CSV file is empty (0 bytes).")
-
-    with open(filepath, "rb") as f:
-        sample = f.read(_SAMPLE_BYTES)
-
-    encodings = _candidate_encodings(sample)
+def _read_csv_with_limits(source_fn, encodings: list[str], max_cells: int | None = None) -> pd.DataFrame:
     errors = []
     for enc in encodings:
         try:
-            df = pd.read_csv(filepath, encoding=enc, low_memory=False)
+            src = source_fn()
+            if max_cells is not None:
+                chunks = []
+                total_rows = 0
+                with pd.read_csv(src, encoding=enc, low_memory=False, chunksize=25000) as reader:
+                    for chunk in reader:
+                        total_rows += len(chunk)
+                        if total_rows * max(len(chunk.columns), 1) > max_cells:
+                            chunks.clear()
+                            del chunk
+                            gc.collect()
+                            raise DatasetTooLargeError()
+                        chunks.append(chunk)
+                if not chunks:
+                    src2 = source_fn()
+                    df = pd.read_csv(src2, encoding=enc, nrows=0)
+                elif len(chunks) == 1:
+                    df = chunks[0]
+                else:
+                    df = pd.concat(chunks, ignore_index=True)
+                    chunks.clear()
+            else:
+                df = pd.read_csv(src, encoding=enc, low_memory=False)
             return _post_process(df)
+        except DatasetTooLargeError:
+            raise
         except pd.errors.EmptyDataError:
             raise ValueError("The CSV file contains no readable headers or data.")
         except pd.errors.ParserError as e:
@@ -73,25 +107,25 @@ def read_csv_path(filepath: str) -> pd.DataFrame:
     raise ValueError(f"Could not parse CSV file. Tried encodings: {'; '.join(errors)}")
 
 
-def read_csv(file_bytes: bytes) -> pd.DataFrame:
+def read_csv_path(filepath: str, max_cells: int | None = None) -> pd.DataFrame:
+    """Read a CSV file directly from disk without loading the full file twice in RAM."""
+    if not os.path.exists(filepath) or os.path.getsize(filepath) == 0:
+        raise ValueError("The uploaded CSV file is empty (0 bytes).")
+
+    with open(filepath, "rb") as f:
+        sample = f.read(_SAMPLE_BYTES)
+
+    encodings = _candidate_encodings(sample)
+    return _read_csv_with_limits(lambda: filepath, encodings, max_cells=max_cells)
+
+
+def read_csv(file_bytes: bytes, max_cells: int | None = None) -> pd.DataFrame:
     """Read CSV bytes, auto-detecting encoding from a 64 KB sample."""
     if not file_bytes:
         raise ValueError("The uploaded CSV file is empty (0 bytes).")
 
     encodings = _candidate_encodings(file_bytes[:_SAMPLE_BYTES])
-    errors = []
-    for enc in encodings:
-        try:
-            df = pd.read_csv(io.BytesIO(file_bytes), encoding=enc, low_memory=False)
-            return _post_process(df)
-        except pd.errors.EmptyDataError:
-            raise ValueError("The CSV file contains no readable headers or data.")
-        except pd.errors.ParserError as e:
-            raise ValueError(f"The CSV file is malformed or corrupted: {e}")
-        except Exception as e:
-            errors.append(f"{enc}: {e}")
-
-    raise ValueError(f"Could not parse CSV file. Tried encodings: {'; '.join(errors)}")
+    return _read_csv_with_limits(lambda: io.BytesIO(file_bytes), encodings, max_cells=max_cells)
 
 
 def _read_head_from_path(filepath: str, n: int = 16) -> bytes:
@@ -167,7 +201,7 @@ def read_excel_sheets(file_bytes: bytes) -> list[str]:
         raise ValueError(f"Could not read Excel file: {e}")
 
 
-def _stream_xlsx_sheet(source, sheet_name: str) -> pd.DataFrame:
+def _stream_xlsx_sheet(source, sheet_name: str, max_cells: int | None = None) -> pd.DataFrame:
     """Stream an .xlsx worksheet via openpyxl read_only mode without allocating Cell objects."""
     wb = None
     try:
@@ -221,6 +255,10 @@ def _stream_xlsx_sheet(source, sheet_name: str) -> pd.DataFrame:
 
             if any(v is not None for v in r_list):
                 last_non_empty_idx = len(data_rows)
+                if max_cells is not None and (last_non_empty_idx + 1) * max(len(headers), 1) > max_cells:
+                    data_rows.clear()
+                    gc.collect()
+                    raise DatasetTooLargeError()
             data_rows.append(r_list)
 
         if last_non_empty_idx < 0:
@@ -248,7 +286,7 @@ def _stream_xlsx_sheet(source, sheet_name: str) -> pd.DataFrame:
                 pass
 
 
-def read_excel_sheet_path(filepath: str, sheet_name: str) -> pd.DataFrame:
+def read_excel_sheet_path(filepath: str, sheet_name: str, max_cells: int | None = None) -> pd.DataFrame:
     """Read a specific worksheet cleanly from an Excel file path."""
     if not os.path.exists(filepath) or os.path.getsize(filepath) == 0:
         raise ValueError("The uploaded Excel file is empty (0 bytes).")
@@ -261,8 +299,10 @@ def read_excel_sheet_path(filepath: str, sheet_name: str) -> pd.DataFrame:
         if is_xls:
             df = pd.read_excel(filepath, sheet_name=sheet_name, engine="xlrd")
         else:
-            df = _stream_xlsx_sheet(filepath, sheet_name)
+            df = _stream_xlsx_sheet(filepath, sheet_name, max_cells=max_cells)
         return _post_process(df)
+    except DatasetTooLargeError:
+        raise
     except ValueError:
         raise
     except (zipfile.BadZipFile, InvalidFileException, xlrd.biffh.XLRDError, EOFError) as e:
@@ -271,7 +311,7 @@ def read_excel_sheet_path(filepath: str, sheet_name: str) -> pd.DataFrame:
         raise ValueError(f"Could not read Excel sheet '{sheet_name}': {e}")
 
 
-def read_excel_sheet(file_bytes: bytes, sheet_name: str) -> pd.DataFrame:
+def read_excel_sheet(file_bytes: bytes, sheet_name: str, max_cells: int | None = None) -> pd.DataFrame:
     """Read a specific sheet from Excel bytes."""
     if not file_bytes:
         raise ValueError("The uploaded Excel file is empty (0 bytes).")
@@ -283,8 +323,10 @@ def read_excel_sheet(file_bytes: bytes, sheet_name: str) -> pd.DataFrame:
         if is_xls:
             df = pd.read_excel(io.BytesIO(file_bytes), sheet_name=sheet_name, engine="xlrd")
         else:
-            df = _stream_xlsx_sheet(file_bytes, sheet_name)
+            df = _stream_xlsx_sheet(file_bytes, sheet_name, max_cells=max_cells)
         return _post_process(df)
+    except DatasetTooLargeError:
+        raise
     except ValueError:
         raise
     except (zipfile.BadZipFile, InvalidFileException, xlrd.biffh.XLRDError, EOFError) as e:
@@ -298,7 +340,7 @@ def _post_process(df: pd.DataFrame) -> pd.DataFrame:
     if df is None or len(df.columns) == 0:
         return pd.DataFrame()
 
-    df = df.copy()
+    # Readers pass a newly allocated DataFrame, so resetting RangeIndex in place avoids a second full copy
     df.index = pd.RangeIndex(len(df))
 
     cols = list(df.columns)

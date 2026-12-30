@@ -1,6 +1,6 @@
 /* datatable.js — Shared paginated dataset preview component used by all pages */
 import * as api from "./api.js";
-import { escHtml } from "./app.js";
+import { escHtml, renderErrorWithRetry } from "./app.js";
 
 /**
  * Render a smart dataset preview with a fast initial view and a full paginated viewer.
@@ -34,7 +34,7 @@ export async function renderDataPreview(container, dataset, opts = {}) {
 
     container.querySelector("#dt-view-full").onclick = () => _openFullView(container, dataset, which);
   } catch (e) {
-    container.innerHTML = `<div class="alert alert-error">✗ ${escHtml(e.message)}</div>`;
+    renderErrorWithRetry(container, e, () => renderDataPreview(container, dataset, opts), dataset);
   }
 }
 
@@ -89,7 +89,7 @@ async function _renderFullTable(container, dataset, which, page, pageSize) {
     container.querySelector("#dt-next").onclick = () => _renderFullTable(container, dataset, which, Math.min(totalPages-1, page+1), pageSize);
     container.querySelector("#dt-page-size").onchange = (e) => _renderFullTable(container, dataset, which, 0, parseInt(e.target.value));
   } catch (e) {
-    container.innerHTML = `<div class="alert alert-error">✗ ${escHtml(e.message)}</div>`;
+    renderErrorWithRetry(container, e, () => _renderFullTable(container, dataset, which, page, pageSize), dataset);
   }
 }
 

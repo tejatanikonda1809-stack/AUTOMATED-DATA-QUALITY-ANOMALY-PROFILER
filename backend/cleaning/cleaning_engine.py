@@ -6,6 +6,12 @@ from backend.analysis.type_analyzer import preview_type_conversion
 from backend.utils.df_utils import is_numeric_col, can_be_numeric, clean_numeric_series, get_missing_mask, round_half_up
 
 
+def _ensure_mutable_col(df: pd.DataFrame, column: str):
+    """Convert Categorical columns to object before mutating cell values so new categories never fail."""
+    if isinstance(df[column].dtype, pd.CategoricalDtype):
+        df[column] = df[column].astype(object)
+
+
 def edit_cell(df: pd.DataFrame, row_index: int, column: str, new_value) -> tuple[pd.DataFrame, dict]:
     """Edit a single cell. Returns (updated_df, history_entry)."""
     if column not in df.columns:
@@ -14,6 +20,7 @@ def edit_cell(df: pd.DataFrame, row_index: int, column: str, new_value) -> tuple
         raise ValueError(f"Row index {row_index} not found.")
     original = df.at[row_index, column]
     df = df.copy()
+    _ensure_mutable_col(df, column)
 
     # If column is numeric, try casting new_value to float/int
     if pd.api.types.is_numeric_dtype(df[column]):
@@ -47,6 +54,7 @@ def resolve_outlier(df: pd.DataFrame, row_index: int, column: str, resolution: s
     
     original = df.at[row_index, column]
     df = df.copy()
+    _ensure_mutable_col(df, column)
     entries = []
     
     if resolution in ("keep", "leave_unchanged"):
@@ -186,6 +194,7 @@ def fill_missing(df: pd.DataFrame, column: str, method: str, manual_value=None) 
         raise ValueError(f"No missing values found in column '{column}'.")
 
     df = df.copy()
+    _ensure_mutable_col(df, column)
 
     if method == "delete_row":
         return delete_rows(df, missing_indices)
@@ -340,6 +349,7 @@ def resolve_suspicious_value(df: pd.DataFrame, row_index: int, column: str, reso
 
     original = df.at[row_index, column]
     df = df.copy()
+    _ensure_mutable_col(df, column)
     entries = []
 
     if resolution == "delete_row":

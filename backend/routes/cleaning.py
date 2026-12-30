@@ -29,7 +29,7 @@ def _update_and_reanalyze(sid, dk, new_df, entry):
     kept_cells = sm.get_kept_cells(sid, dk)
     fresh_analysis = run_full_analysis(new_df, kept_cells=kept_cells)
     sm.set_analysis(sid, dk, fresh_analysis)
-    return sm.get_analysis(sid, dk)
+    return sm.get_analysis(sid, dk, summary=True)
 
 
 @bp.route("/edit-cell", methods=["POST"])
@@ -51,13 +51,20 @@ def edit_cell():
 @bp.route("/delete-rows", methods=["POST"])
 def delete_rows():
     data = request.json or {}
-    err = _require(data, "session_id", "dataset", "row_indices")
+    err = _require(data, "session_id", "dataset")
     if err: return err
+    if "row_indices" not in data and "category" not in data:
+        return jsonify({"error": "Missing required field: row_indices"}), 400
     sid, dk = data["session_id"], data["dataset"]
     df = sm.get_working_df(sid, dk)
     if df is None: return jsonify({"error": "Dataset not found."}), 404
     try:
-        indices = [int(i) for i in data["row_indices"]]
+        if data.get("use_server_indices") or ("row_indices" not in data and data.get("category")):
+            indices = sm.resolve_issue_indices(
+                sid, dk, data.get("category"), data.get("column"), data.get("type") or data.get("issue_type")
+            )
+        else:
+            indices = [int(i) for i in data["row_indices"]]
         new_df, entry = ce.delete_rows(df, indices)
         sm.adjust_resolved_indices(sid, dk, indices)
         analysis = _update_and_reanalyze(sid, dk, new_df, entry)
@@ -235,12 +242,12 @@ def reset_working():
     if err: return err
     sid, dk = data["session_id"], data["dataset"]
     sm.reset_working(sid, dk)
-    orig = sm.get_original_df(sid, dk)
-    if orig is not None:
+    working = sm.get_working_df(sid, dk)
+    if working is not None:
         kept_cells = sm.get_kept_cells(sid, dk)
-        fresh_analysis = run_full_analysis(orig, kept_cells=kept_cells)
+        fresh_analysis = run_full_analysis(working, kept_cells=kept_cells)
         sm.set_analysis(sid, dk, fresh_analysis)
-    return jsonify({"success": True, "message": "Working dataset reset to original.", "analysis": sm.get_analysis(sid, dk)})
+    return jsonify({"success": True, "message": "Working dataset reset to original.", "analysis": sm.get_analysis(sid, dk, summary=True)})
 
 
 @bp.route("/finalize", methods=["POST"])
@@ -255,7 +262,7 @@ def finalize():
     kept_cells = sm.get_kept_cells(sid, dk)
     fresh_analysis = run_full_analysis(df, kept_cells=kept_cells)
     sm.set_analysis(sid, dk, fresh_analysis)
-    return jsonify({"success": True, "message": "Dataset finalized.", "rows": len(df), "cols": len(df.columns), "analysis": sm.get_analysis(sid, dk)})
+    return jsonify({"success": True, "message": "Dataset finalized.", "rows": len(df), "cols": len(df.columns), "analysis": sm.get_analysis(sid, dk, summary=True)})
 
 
 @bp.route("/resolve-outlier", methods=["POST"])
@@ -365,7 +372,7 @@ def resolve_outlier():
         if all_entries:
             filtered_analysis = _update_and_reanalyze(sid, dk, new_df, all_entries)
         else:
-            filtered_analysis = sm.get_analysis(sid, dk)
+            filtered_analysis = sm.get_analysis(sid, dk, summary=True)
 
         return jsonify({"success": True, "entries": all_entries, "analysis": filtered_analysis})
     except Exception as e:
@@ -518,6 +525,8 @@ def resolve_suspicious():
                     raise ValueError(f"Could not compute imputation value: {desc}")
                 new_df[col_name] = clean_numeric_series(new_df[col_name])
             else:
+                if isinstance(new_df[col_name].dtype, pd.CategoricalDtype):
+                    new_df[col_name] = new_df[col_name].astype(object)
                 series = new_df[col_name].copy()
                 for r in row_indices:
                     if r in series.index:
@@ -526,6 +535,8 @@ def resolve_suspicious():
                 if fill_val is None:
                     raise ValueError(f"Could not compute mode: {desc}")
 
+            if isinstance(new_df[col_name].dtype, pd.CategoricalDtype):
+                new_df[col_name] = new_df[col_name].astype(object)
             for r in row_indices:
                 if r in new_df.index:
                     orig_val = df.at[r, col_name] if r in df.index else None
@@ -546,7 +557,7 @@ def resolve_suspicious():
         if all_entries:
             fresh_analysis = _update_and_reanalyze(sid, dk, new_df, all_entries)
         else:
-            fresh_analysis = sm.get_analysis(sid, dk)
+            fresh_analysis = sm.get_analysis(sid, dk, summary=True)
 
         return jsonify({"success": True, "entries": all_entries, "analysis": fresh_analysis})
     except Exception as e:

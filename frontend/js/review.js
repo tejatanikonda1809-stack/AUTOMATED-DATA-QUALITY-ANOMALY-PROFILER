@@ -1,26 +1,26 @@
 /* review.js — Reviewed / Finalized dataset inspection page */
 import * as api from "./api.js";
-import { navigate, showAlert, showModal, escHtml, renderNoDatasetState, updateTopbar } from "./app.js";
-import { renderDataPreview } from "./datatable.js";
+import { navigate, showAlert, showModal, escHtml, renderNoDatasetState, renderErrorWithRetry } from "./app.js";
 
 export async function renderReview(container, dataset) {
+  let st = null;
   try {
-    const st = await api.getDatasetState(dataset);
+    st = await api.getDatasetState(dataset);
     if (!st || st.state === "empty") {
       renderNoDatasetState(container, "Review & Finalize", dataset);
       return;
     }
-  } catch {
-    renderNoDatasetState(container, "Review & Finalize", dataset);
+  } catch (e) {
+    renderErrorWithRetry(container, e, () => renderReview(container, dataset), dataset);
     return;
   }
 
   container.innerHTML = `<div class="loading-overlay" style="min-height:200px"><div class="spinner spinner-lg"></div><div class="loading-text">Loading dataset state...</div></div>`;
   try {
-    const stateRes = await api.getDatasetState(dataset);
+    const stateRes = st;
     renderReviewPage(container, dataset, stateRes);
   } catch (e) {
-    container.innerHTML = `<div class="alert alert-error">✗ ${escHtml(e.message)}</div>`;
+    renderErrorWithRetry(container, e, () => renderReview(container, dataset), dataset);
   }
 }
 

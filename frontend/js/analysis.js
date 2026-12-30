@@ -1,6 +1,6 @@
 /* analysis.js — Dataset overview / quality analysis page */
 import * as api from "./api.js";
-import { navigate, severityBadge, fmtNum, escHtml, renderNoDatasetState } from "./app.js";
+import { navigate, severityBadge, fmtNum, escHtml, renderNoDatasetState, renderErrorWithRetry } from "./app.js";
 
 export async function renderOverview(container, dataset) {
   try {
@@ -9,8 +9,8 @@ export async function renderOverview(container, dataset) {
       renderNoDatasetState(container, "Dataset Overview", dataset);
       return;
     }
-  } catch {
-    renderNoDatasetState(container, "Dataset Overview", dataset);
+  } catch (e) {
+    renderErrorWithRetry(container, e, () => renderOverview(container, dataset), dataset);
     return;
   }
 
@@ -18,10 +18,13 @@ export async function renderOverview(container, dataset) {
   try {
     let res;
     try { res = await api.getAnalysis(dataset); }
-    catch { res = await api.analyze(dataset); }
+    catch (err) {
+      if (err && (err.isRetryable || err.isSessionLost || err.isTooLarge)) throw err;
+      res = await api.analyze(dataset);
+    }
     renderAnalysis(container, res.analysis, dataset);
   } catch (e) {
-    container.innerHTML = `<div class="alert alert-error">✗ ${escHtml(e.message)}</div>`;
+    renderErrorWithRetry(container, e, () => renderOverview(container, dataset), dataset);
   }
 }
 

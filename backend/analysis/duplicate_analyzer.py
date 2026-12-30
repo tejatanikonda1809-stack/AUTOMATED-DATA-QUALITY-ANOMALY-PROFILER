@@ -19,7 +19,7 @@ def analyze_duplicates(df: pd.DataFrame) -> dict:
         # Group by all columns to find groups
         group_cols = list(df.columns)
         try:
-            grouped = dup_df.groupby(group_cols, dropna=False)
+            grouped = dup_df.groupby(group_cols, dropna=False, observed=True)
             for key, grp in grouped:
                 if len(grp) < 2:
                     continue

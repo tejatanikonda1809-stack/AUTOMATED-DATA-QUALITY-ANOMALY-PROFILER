@@ -1,6 +1,6 @@
 /* upload.js — Clean, professional upload module for CSV & Excel datasets */
 import * as api from "./api.js";
-import { state, navigate, showAlert, escHtml, updateTopbar } from "./app.js";
+import { state, navigate, showAlert, escHtml, updateTopbar, renderErrorWithRetry } from "./app.js";
 import { renderDataPreview } from "./datatable.js";
 
 // ===== HOME / MODE SELECTION =====
@@ -218,7 +218,16 @@ export async function renderUpload(container, dataset) {
       }, dataset);
     }
   } catch (e) {
-    // If no session or empty, dropzone remains clean
+    if (e && e.isRetryable) {
+      renderErrorWithRetry(container, e, () => renderUpload(container, dataset), dataset);
+      return;
+    }
+    if (e && e.isSessionLost) {
+      const alertBox = container.querySelector("#upload-alerts");
+      if (alertBox) {
+        alertBox.innerHTML = `<div class="alert alert-warning">⚠️ No dataset loaded. Please upload a dataset again.</div>`;
+      }
+    }
   }
 }
 
@@ -292,7 +301,26 @@ function wireDropzone(container, dataset) {
         const cols = finalRes.source_info?.cols ?? 0;
         alertBox.innerHTML = `<div class="alert alert-success">✓ Loaded worksheet '<strong>${escHtml(sheet)}</strong>' from <strong>${escHtml(fname)}</strong> (${rows.toLocaleString()} rows × ${cols} columns).</div>`;
       } catch (e) {
-        alertBox.innerHTML = `<div class="alert alert-error">✗ Unable to load worksheet '${escHtml(sheet)}': ${escHtml(e.message)}</div>`;
+        const msg = (e && e.isTooLarge)
+          ? e.message
+          : (e && e.isSessionLost)
+          ? "No dataset loaded. Please upload a dataset again."
+          : (e && e.isRetryable)
+          ? "The server is busy or restarting. Please retry in a minute."
+          : `Unable to load worksheet '${sheet}': ${(e && e.message) || "Unknown error."}`;
+        const canRetry = Boolean(e && (e.isRetryable || e.isTooLarge));
+        alertBox.innerHTML = `
+          <div class="alert alert-error" style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:0.75rem">
+            <span>✗ ${escHtml(msg)}</span>
+            ${canRetry ? `<button class="btn btn-secondary btn-sm" id="btn-retry-sheet-load">🔄 Retry</button>` : ""}
+          </div>
+        `;
+        const btnRetrySheet = alertBox.querySelector("#btn-retry-sheet-load");
+        if (btnRetrySheet) {
+          btnRetrySheet.onclick = () => {
+            if (!container._uploadBusy) btnLoadExcel.click();
+          };
+        }
       } finally {
         container._uploadBusy = false;
         btnLoadExcel.disabled = false;
@@ -346,9 +374,9 @@ async function processFile(file, container, dataset) {
   }
 
   const cfg = await api.getUploadConfig();
-  const maxMb = cfg.max_upload_mb || 100;
+  const maxMb = cfg.max_upload_mb || 50;
   if (file.size > maxMb * 1024 * 1024) {
-    alertBox.innerHTML = `<div class="alert alert-error">✗ File '<strong>${escHtml(filename)}</strong>' (${escHtml(sizeText)}) exceeds the maximum upload limit of ${maxMb} MB. Please reduce or split the dataset and try again.</div>`;
+    alertBox.innerHTML = `<div class="alert alert-error">✗ This dataset is too large for this server. Please use a smaller file or the local version. (${escHtml(sizeText)} &gt; ${maxMb} MB limit)</div>`;
     return;
   }
 
@@ -438,7 +466,22 @@ async function processFile(file, container, dataset) {
       alertBox.innerHTML = `<div class="alert alert-success">✓ File '<strong>${escHtml(filename)}</strong>' (${escHtml(sizeText)}) loaded and analyzed (${rows.toLocaleString()} rows × ${cols} columns).</div>`;
     }
   } catch (e) {
-    alertBox.innerHTML = `<div class="alert alert-error">✗ Unable to load '<strong>${escHtml(filename)}</strong>' (${escHtml(sizeText)}): ${escHtml(e.message)}</div>`;
+    const msg = (e && (e.isTooLarge || e.isRetryable || e.isSessionLost))
+      ? e.message
+      : `Unable to load '${filename}' (${sizeText}): ${(e && e.message) || "Unknown error."}`;
+    const showRetry = Boolean(e && (e.isRetryable || e.isTooLarge));
+    alertBox.innerHTML = `
+      <div class="alert alert-error" style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:0.75rem">
+        <span>✗ ${escHtml(msg)}</span>
+        ${showRetry ? `<button class="btn btn-secondary btn-sm" id="btn-retry-file-upload">🔄 Retry</button>` : ""}
+      </div>
+    `;
+    const btnRetryUpload = alertBox.querySelector("#btn-retry-file-upload");
+    if (btnRetryUpload) {
+      btnRetryUpload.onclick = () => {
+        if (!container._uploadBusy) processFile(file, container, dataset);
+      };
+    }
   } finally {
     container._uploadBusy = false;
     if (dropzone) {

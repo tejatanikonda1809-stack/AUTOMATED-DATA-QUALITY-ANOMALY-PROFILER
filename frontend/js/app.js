@@ -226,8 +226,16 @@ export async function updateTopbar(dataset = "single") {
         <span style="max-width:200px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">${escHtml(info.filename || info.sheet || "Dataset")}</span>
       </div>
     `;
-  } catch {
-    infoEl.innerHTML = "";
+  } catch (e) {
+    if (e && e.isSessionLost) {
+      state.datasetStates[dataset] = "empty";
+      state.datasetMeta[dataset] = null;
+      infoEl.innerHTML = `<span class="badge badge-neutral">No Dataset Loaded</span>`;
+    } else if (e && e.isRetryable) {
+      infoEl.innerHTML = `<span class="badge badge-warning">Server Busy</span>`;
+    } else {
+      infoEl.innerHTML = "";
+    }
   }
 }
 
@@ -251,6 +259,57 @@ export function renderNoDatasetState(container, pageTitle = "this section", data
   `;
   const btn = container.querySelector("#btn-goto-upload");
   if (btn) btn.onclick = () => navigate(uploadPage);
+}
+
+export function renderErrorWithRetry(container, err, onRetry, dataset = "single") {
+  const uploadPage = dataset === "ref" ? "upload-ref" : dataset === "cur" ? "upload-cur" : "upload-single";
+  if (err && err.isSessionLost) {
+    container.innerHTML = `
+      <div class="card" style="max-width:600px; margin:2.5rem auto; text-align:center; padding:2.5rem 1.5rem">
+        <div class="empty-state">
+          <div style="font-size:3rem; margin-bottom:0.75rem">🔄</div>
+          <div class="empty-title" style="font-size:1.125rem; font-weight:800; color:#0f172a; margin-bottom:0.5rem">No Dataset Loaded</div>
+          <div class="empty-sub" style="color:#64748b; font-size:0.875rem; margin-bottom:1.5rem">
+            No dataset loaded. Please upload a dataset again.
+          </div>
+          <div style="display:flex; gap:0.75rem; justify-content:center; flex-wrap:wrap">
+            <button class="btn btn-primary btn-lg" id="btn-err-upload">Upload Dataset Again →</button>
+            <button class="btn btn-secondary btn-lg" id="btn-err-retry">🔄 Retry</button>
+          </div>
+        </div>
+      </div>
+    `;
+    const btnUp = container.querySelector("#btn-err-upload");
+    if (btnUp) btnUp.onclick = () => navigate(uploadPage);
+    const btnRe = container.querySelector("#btn-err-retry");
+    if (btnRe && typeof onRetry === "function") {
+      btnRe.onclick = () => { api.invalidateDatasetCache(dataset); onRetry(); };
+    }
+    return;
+  }
+
+  const isTooLarge = Boolean(err && err.isTooLarge);
+  const msg = (err && err.message) || "The server is busy or restarting. Please retry in a minute.";
+  const heading = isTooLarge ? "Dataset Too Large for Server" : "Server Busy or Restarting";
+  container.innerHTML = `
+    <div class="card" style="max-width:620px; margin:2.5rem auto; text-align:center; padding:2.5rem 1.5rem">
+      <div class="empty-state">
+        <div style="font-size:3rem; margin-bottom:0.75rem">${isTooLarge ? "📦" : "⚠️"}</div>
+        <div class="empty-title" style="font-size:1.125rem; font-weight:800; color:#0f172a; margin-bottom:0.5rem">${escHtml(heading)}</div>
+        <div class="empty-sub" style="color:#64748b; font-size:0.875rem; margin-bottom:1.5rem">${escHtml(msg)}</div>
+        <div style="display:flex; gap:0.75rem; justify-content:center; flex-wrap:wrap">
+          <button class="btn btn-primary btn-lg" id="btn-err-retry">🔄 Retry</button>
+          ${isTooLarge ? `<button class="btn btn-secondary btn-lg" id="btn-err-upload">Upload Smaller File →</button>` : ""}
+        </div>
+      </div>
+    </div>
+  `;
+  const btnRe = container.querySelector("#btn-err-retry");
+  if (btnRe && typeof onRetry === "function") {
+    btnRe.onclick = () => { api.invalidateDatasetCache(dataset); onRetry(); };
+  }
+  const btnUp = container.querySelector("#btn-err-upload");
+  if (btnUp) btnUp.onclick = () => navigate(uploadPage);
 }
 
 // ===== SIDEBAR RENDER =====

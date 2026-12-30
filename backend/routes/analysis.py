@@ -32,8 +32,8 @@ def analyze():
         sm.set_analysis(sid, dataset_key, result)
         if sm.get_original_analysis(sid, dataset_key) is None:
             sm.set_original_analysis(sid, dataset_key, result)
-        filtered = sm.get_analysis(sid, dataset_key)
-        return jsonify({"analysis": filtered if filtered is not None else result})
+        filtered = sm.get_analysis(sid, dataset_key, summary=True)
+        return jsonify({"analysis": filtered if filtered is not None else sm.get_analysis(sid, dataset_key, summary=True)})
     except Exception as e:
         import traceback, logging
         logging.getLogger(__name__).error("Failed to compute analysis:\n%s", traceback.format_exc())
@@ -48,17 +48,18 @@ def get_analysis():
     if not sid:
         return jsonify({"error": "session_id required."}), 400
     try:
-        result = sm.get_analysis(sid, dataset_key)
+        result = sm.get_analysis(sid, dataset_key, summary=True)
         if result is None:
             df = sm.get_working_df(sid, dataset_key)
             if df is not None:
                 kept_cells = sm.get_kept_cells(sid, dataset_key)
                 raw_analysis = run_full_analysis(df, kept_cells=kept_cells)
                 sm.set_analysis(sid, dataset_key, raw_analysis)
-                result = sm.get_analysis(sid, dataset_key)
+                result = sm.get_analysis(sid, dataset_key, summary=True)
             else:
                 return jsonify({"error": "No dataset loaded. Please upload a dataset first."}), 404
-        return jsonify({"analysis": result})
+        meta = sm.get_memory_copy_counts(sid, dataset_key)
+        return jsonify({"analysis": result, "version": meta.get("version", 0)})
     except Exception as e:
         import traceback, logging
         logging.getLogger(__name__).error("Failed to compute analysis:\n%s", traceback.format_exc())
@@ -111,7 +112,13 @@ def affected_rows():
     data = request.json or {}
     sid = data.get("session_id")
     dataset_key = data.get("dataset", "single")
-    indices = data.get("indices", [])
+    indices = data.get("indices")
+    category = data.get("category")
+    column = data.get("column")
+    issue_type = data.get("type") or data.get("issue_type")
+    from_server = bool(data.get("from_server", False))
+    page = data.get("page")
+    page_size = data.get("page_size", 50)
 
     if not sid:
         return jsonify({"error": "session_id required."}), 400
@@ -124,6 +131,10 @@ def affected_rows():
         return jsonify({"error": "Dataset not found."}), 404
 
     try:
+        if (from_server or not indices) and category:
+            indices = sm.resolve_issue_indices(sid, dataset_key, category, column, issue_type)
+        indices = indices or []
+
         int_indices = []
         for i in indices:
             try:
@@ -131,21 +142,39 @@ def affected_rows():
             except (ValueError, TypeError):
                 pass
 
-        # Try exact label match first
+        # Try exact label match first (only index lookup into df.index)
         existing = [i for i in indices if i in df.index]
         if not existing and int_indices:
             existing = [i for i in int_indices if i in df.index]
 
-        if existing:
-            subset = df.loc[existing]
+        total = len(existing)
+        paginated = page is not None
+        if paginated:
+            page_int = max(0, int(page))
+            ps_int = min(max(int(page_size), 1), 200)
+            total_pages = max(1, (total + ps_int - 1) // ps_int)
+            start = page_int * ps_int
+            existing_slice = existing[start : start + ps_int]
+        else:
+            existing_slice = existing
+
+        if existing_slice:
+            subset = df.loc[existing_slice]
         else:
             subset = df.iloc[0:0]
 
-        # Compute cross-category flags and per-cell reason details for rows
+        # Restrict cross-category annotations to requested rows so responses stay small on large datasets
+        target_set = set()
+        for idx_val in existing_slice:
+            try:
+                target_set.add(int(idx_val))
+            except (ValueError, TypeError):
+                pass
+
         row_flags = {}
         cell_flags = {}
-        analysis = sm.get_analysis(sid, dataset_key)
-        if analysis and "issue_center" in analysis:
+        analysis = sm.get_analysis(sid, dataset_key, summary=False)
+        if analysis and "issue_center" in analysis and target_set:
             for issue in analysis["issue_center"]:
                 cat = issue.get("category")
                 col = issue.get("column")
@@ -153,10 +182,11 @@ def affected_rows():
                 for r_idx in issue.get("affected_indices", []):
                     try:
                         r_int = int(r_idx)
-                        if r_int not in row_flags:
-                            row_flags[r_int] = []
-                        if label not in row_flags[r_int]:
-                            row_flags[r_int].append(label)
+                        if r_int in target_set:
+                            if r_int not in row_flags:
+                                row_flags[r_int] = []
+                            if label not in row_flags[r_int]:
+                                row_flags[r_int].append(label)
                     except (ValueError, TypeError):
                         pass
 
@@ -165,14 +195,15 @@ def affected_rows():
                     if r_d is not None and col:
                         try:
                             r_d_int = int(r_d)
-                            if r_d_int not in cell_flags:
-                                cell_flags[r_d_int] = {}
-                            cell_flags[r_d_int][col] = {
-                                "reason": d.get("reason"),
-                                "severity": d.get("severity"),
-                                "original_value": d.get("original_value"),
-                                "category": cat,
-                            }
+                            if r_d_int in target_set:
+                                if r_d_int not in cell_flags:
+                                    cell_flags[r_d_int] = {}
+                                cell_flags[r_d_int][col] = {
+                                    "reason": d.get("reason"),
+                                    "severity": d.get("severity"),
+                                    "original_value": d.get("original_value"),
+                                    "category": cat,
+                                }
                         except (ValueError, TypeError):
                             pass
 
@@ -183,6 +214,11 @@ def affected_rows():
             rec["_cell_flags"] = cell_flags.get(rid, {})
         records_data["row_flags"] = row_flags
         records_data["cell_flags"] = cell_flags
+        records_data["total"] = total
+        if paginated:
+            records_data["page"] = page_int
+            records_data["page_size"] = ps_int
+            records_data["total_pages"] = total_pages
 
         return jsonify(records_data)
     except Exception as e:
@@ -198,7 +234,8 @@ def dataset_state():
     sess = sm.get_session(sid)
     if not sess:
         return jsonify({"error": "Session not found."}), 404
-    ds = sess.get(dataset_key, {})
+    dk = sm.normalize_key(dataset_key)
+    ds = sess.get(dk, {})
     
     # Calculate current info from working_df if available
     current_info = {}
@@ -219,5 +256,6 @@ def dataset_state():
         "current_info": current_info,
         "has_analysis": ds.get("analysis") is not None,
         "change_count": len(ds.get("change_history", [])),
+        "version": ds.get("version", 0),
         "mode": sess.get("mode"),
     })

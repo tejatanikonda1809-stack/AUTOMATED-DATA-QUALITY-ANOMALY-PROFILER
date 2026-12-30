@@ -5,6 +5,13 @@ from backend.app import create_app
 from backend.services import session_manager as sm
 
 
+@pytest.fixture(autouse=True)
+def _isolate_test_storage(tmp_path, monkeypatch):
+    """Isolate disk-backed session storage during pytest runs so repo uploads/ stays clean."""
+    monkeypatch.setenv("CLEANCORE_UPLOAD_FOLDER", str(tmp_path))
+    yield
+
+
 @pytest.fixture
 def app():
     app = create_app()

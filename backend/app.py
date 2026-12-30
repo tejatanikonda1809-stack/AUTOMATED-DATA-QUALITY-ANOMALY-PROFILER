@@ -1,11 +1,14 @@
 """Flask application factory."""
+import gzip
 import math
 import os
 import numpy as np
 import pandas as pd
-from flask import Flask, send_from_directory
+from flask import Flask, request, send_from_directory
 from flask.json.provider import DefaultJSONProvider
 from flask_cors import CORS
+from werkzeug.exceptions import HTTPException
+from backend.utils.validators import DATASET_TOO_LARGE_MESSAGE
 from .routes import upload, analysis, cleaning, visualization, comparison, reports
 
 
@@ -54,12 +57,17 @@ def create_app():
     )
     app.json_provider_class = SafeJSONProvider
     app.json = SafeJSONProvider(app)
-    max_upload_mb = int(os.environ.get("MAX_UPLOAD_MB", 100))
+    # Defaults tuned for Render 512 MB free tier; run.py overrides higher for local desktop execution.
+    max_upload_mb = int(os.environ.get("MAX_UPLOAD_MB", 50))
+    max_dataset_cells = int(os.environ.get("MAX_DATASET_CELLS", 1_500_000))
+    max_dataset_memory_mb = float(os.environ.get("MAX_DATASET_MEMORY_MB", 120))
     app.config["MAX_UPLOAD_MB"] = max_upload_mb
+    app.config["MAX_DATASET_CELLS"] = max_dataset_cells
+    app.config["MAX_DATASET_MEMORY_MB"] = max_dataset_memory_mb
     app.config["MAX_CONTENT_LENGTH"] = max_upload_mb * 1024 * 1024
     app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", os.urandom(24).hex())
     project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-    app.config["UPLOAD_FOLDER"] = os.path.join(project_root, "uploads")
+    app.config["UPLOAD_FOLDER"] = os.environ.get("CLEANCORE_UPLOAD_FOLDER") or os.path.join(project_root, "uploads")
     os.makedirs(app.config["UPLOAD_FOLDER"], exist_ok=True)
 
     app.config["REPORTS_FOLDER"] = os.path.join(project_root, "generated_reports")
@@ -84,14 +92,38 @@ def create_app():
 
     @app.errorhandler(413)
     def too_large(e):
-        limit_mb = app.config.get("MAX_UPLOAD_MB", 100)
-        return {"error": f"File is too large. Maximum supported upload size is {limit_mb} MB."}, 413
+        return {"error": DATASET_TOO_LARGE_MESSAGE, "code": "DATASET_TOO_LARGE"}, 413
+
+    @app.errorhandler(Exception)
+    def handle_unexpected_error(e):
+        if isinstance(e, HTTPException):
+            return {"error": e.description or "Request error."}, e.code
+        app.logger.exception("Unhandled server exception")
+        return {
+            "error": "The server encountered an unexpected error processing this request. Please retry in a moment."
+        }, 500
 
     @app.after_request
-    def add_no_cache_headers(response):
+    def add_no_cache_and_gzip(response):
         response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate, max-age=0"
         response.headers["Pragma"] = "no-cache"
         response.headers["Expires"] = "0"
+
+        accept_enc = request.headers.get("Accept-Encoding", "").lower()
+        if (
+            "gzip" in accept_enc
+            and not response.direct_passthrough
+            and "Content-Encoding" not in response.headers
+            and response.mimetype in ("application/json", "text/html", "text/css", "application/javascript")
+        ):
+            raw = response.get_data()
+            if len(raw) >= 512:
+                compressed = gzip.compress(raw, compresslevel=5)
+                if len(compressed) < len(raw):
+                    response.set_data(compressed)
+                    response.headers["Content-Encoding"] = "gzip"
+                    response.headers["Vary"] = "Accept-Encoding"
+                    response.headers["Content-Length"] = str(len(compressed))
         return response
 
     return app

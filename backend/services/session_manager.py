@@ -1,13 +1,31 @@
-"""In-memory session manager for dataset state."""
-import uuid
+"""In-memory session manager keeping only the working DataFrame in RAM and spilling original/finalized compressed to disk."""
 import copy
+import gc
+import os
 import threading
-import pandas as pd
+import uuid
 from datetime import datetime, timezone
 from typing import Optional
+import pandas as pd
+from backend.utils.df_utils import optimize_dataframe_dtypes
 
 _lock = threading.Lock()
 _sessions: dict[str, dict] = {}
+_PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+
+
+def _storage_dir() -> str:
+    d = os.environ.get("CLEANCORE_UPLOAD_FOLDER") or os.path.join(_PROJECT_ROOT, "uploads")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _safe_remove_file(path: Optional[str]):
+    if path and os.path.exists(path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
 
 
 def new_session() -> str:
@@ -20,8 +38,10 @@ def new_session() -> str:
 def _empty_dataset_state():
     return {
         "original_df": None,
+        "original_path": None,
         "working_df": None,
         "finalized_df": None,
+        "finalized_path": None,
         "source_info": {},
         "analysis": None,
         "original_analysis": None,
@@ -30,6 +50,12 @@ def _empty_dataset_state():
         "resolved_outliers": [],
         "resolved_suspicious": [],
         "state": "empty",  # empty | uploaded | analyzed | finalized
+        "version": 0,
+        "filter_version": 0,
+        "cached_filtered_analysis": None,
+        "cached_filtered_key": None,
+        "cached_summary_analysis": None,
+        "cached_summary_key": None,
     }
 
 
@@ -42,6 +68,15 @@ def _empty_session():
         "comparison_result": None,
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
+
+
+def _invalidate_analysis_cache_locked(ds: dict, bump_filter: bool = False):
+    if bump_filter:
+        ds["filter_version"] = ds.get("filter_version", 0) + 1
+    ds["cached_filtered_analysis"] = None
+    ds["cached_filtered_key"] = None
+    ds["cached_summary_analysis"] = None
+    ds["cached_summary_key"] = None
 
 
 def get_session(sid: str) -> Optional[dict]:
@@ -82,27 +117,48 @@ def set_ds(sid: str, dataset_key: str, ds: dict):
 
 
 def set_original(sid: str, dataset_key: str, df: pd.DataFrame, source_info: dict, take_ownership: bool = False):
+    """Optimize dtypes, persist original compressed on disk, and keep ONLY the working copy in RAM."""
     dataset_key = normalize_key(dataset_key)
+    work_df = optimize_dataframe_dtypes(df if take_ownership else df.copy())
+
+    orig_path = os.path.join(_storage_dir(), f"{sid}_{dataset_key}_orig.pkl.gz")
+    work_df.to_pickle(orig_path, compression="gzip")
+
+    old_orig_path = None
+    old_final_path = None
     with _lock:
         sess = _sessions.get(sid)
         if not sess:
+            _safe_remove_file(orig_path)
             return
-        sess[dataset_key]["original_df"] = df if take_ownership else df.copy()
-        sess[dataset_key]["working_df"] = df.copy()
-        sess[dataset_key]["finalized_df"] = None
-        sess[dataset_key]["source_info"] = source_info
-        sess[dataset_key]["analysis"] = None
-        sess[dataset_key]["original_analysis"] = None
-        sess[dataset_key]["change_history"] = []
-        sess[dataset_key]["kept_cells"] = set()
-        sess[dataset_key]["resolved_outliers"] = []
-        sess[dataset_key]["resolved_suspicious"] = []
-        sess[dataset_key]["state"] = "uploaded"
+        ds = sess[dataset_key]
+        old_orig_path = ds.get("original_path")
+        old_final_path = ds.get("finalized_path")
+
+        ds["original_df"] = None  # Never keep duplicate original DataFrame in memory
+        ds["original_path"] = orig_path
+        ds["working_df"] = work_df
+        ds["finalized_df"] = None
+        ds["finalized_path"] = None
+        ds["source_info"] = source_info
+        ds["analysis"] = None
+        ds["original_analysis"] = None
+        ds["change_history"] = []
+        ds["kept_cells"] = set()
+        ds["resolved_outliers"] = []
+        ds["resolved_suspicious"] = []
+        ds["state"] = "uploaded"
+        ds["version"] = ds.get("version", 0) + 1
+        _invalidate_analysis_cache_locked(ds, bump_filter=True)
+
+    if old_orig_path and old_orig_path != orig_path:
+        _safe_remove_file(old_orig_path)
+    if old_final_path:
+        _safe_remove_file(old_final_path)
 
 
 def set_upload_file(sid: str, dataset_key: str, filepath: str, filename: str, size_mb: float):
     """Store uploaded workbook disk path on session, removing any replaced file safely."""
-    import os
     dataset_key = normalize_key(dataset_key)
     old_path = None
     with _lock:
@@ -114,11 +170,8 @@ def set_upload_file(sid: str, dataset_key: str, filepath: str, filename: str, si
         sess[f"_upload_path_{dataset_key}"] = filepath
         sess[f"_excel_filename_{dataset_key}"] = filename
         sess[f"_excel_sizemb_{dataset_key}"] = size_mb
-    if old_path and old_path != filepath and os.path.exists(old_path):
-        try:
-            os.remove(old_path)
-        except OSError:
-            pass
+    if old_path and old_path != filepath:
+        _safe_remove_file(old_path)
 
 
 def get_upload_file(sid: str, dataset_key: str) -> dict:
@@ -138,14 +191,20 @@ def get_upload_file(sid: str, dataset_key: str) -> dict:
 
 def get_working_df(sid: str, dataset_key: str) -> Optional[pd.DataFrame]:
     dataset_key = normalize_key(dataset_key)
+    final_path = None
     with _lock:
         sess = _sessions.get(sid)
         if not sess:
             return None
-        w_df = sess[dataset_key].get("working_df")
-        if w_df is None:
-            w_df = sess[dataset_key].get("finalized_df")
-        return w_df
+        ds = sess[dataset_key]
+        if ds.get("working_df") is not None:
+            return ds["working_df"]
+        if ds.get("finalized_df") is not None:
+            return ds["finalized_df"]
+        final_path = ds.get("finalized_path")
+    if final_path and os.path.exists(final_path):
+        return pd.read_pickle(final_path, compression="gzip")
+    return None
 
 
 def set_working_df(sid: str, dataset_key: str, df: pd.DataFrame):
@@ -154,17 +213,28 @@ def set_working_df(sid: str, dataset_key: str, df: pd.DataFrame):
         sess = _sessions.get(sid)
         if not sess:
             return
-        sess[dataset_key]["working_df"] = df.copy()
-        sess[dataset_key]["analysis"] = None  # Invalidate cached analysis
+        ds = sess[dataset_key]
+        ds["working_df"] = df
+        ds["analysis"] = None
+        ds["version"] = ds.get("version", 0) + 1
+        _invalidate_analysis_cache_locked(ds)
 
 
 def get_original_df(sid: str, dataset_key: str) -> Optional[pd.DataFrame]:
+    """Load the original dataset on demand from compressed disk storage (never kept in RAM)."""
     dataset_key = normalize_key(dataset_key)
+    orig_path = None
     with _lock:
         sess = _sessions.get(sid)
         if not sess:
             return None
-        return sess[dataset_key].get("original_df")
+        ds = sess[dataset_key]
+        if ds.get("original_df") is not None:
+            return ds["original_df"]
+        orig_path = ds.get("original_path")
+    if orig_path and os.path.exists(orig_path):
+        return pd.read_pickle(orig_path, compression="gzip")
+    return None
 
 
 def add_history(sid: str, dataset_key: str, entry: dict):
@@ -194,9 +264,11 @@ def add_kept_cell(sid: str, dataset_key: str, row_index: int, column: str):
         sess = _sessions.get(sid)
         if not sess:
             return
-        if "kept_cells" not in sess[dataset_key]:
-            sess[dataset_key]["kept_cells"] = set()
-        sess[dataset_key]["kept_cells"].add((int(row_index), str(column)))
+        ds = sess[dataset_key]
+        if "kept_cells" not in ds:
+            ds["kept_cells"] = set()
+        ds["kept_cells"].add((int(row_index), str(column)))
+        _invalidate_analysis_cache_locked(ds, bump_filter=True)
 
 
 def get_kept_cells(sid: str, dataset_key: str) -> set:
@@ -215,7 +287,9 @@ def clear_kept_cells(sid: str, dataset_key: str):
         sess = _sessions.get(sid)
         if not sess:
             return
-        sess[dataset_key]["kept_cells"] = set()
+        ds = sess[dataset_key]
+        ds["kept_cells"] = set()
+        _invalidate_analysis_cache_locked(ds, bump_filter=True)
 
 
 def add_resolved_outlier(sid: str, dataset_key: str, column: str, row_index: int, value=None):
@@ -224,14 +298,16 @@ def add_resolved_outlier(sid: str, dataset_key: str, column: str, row_index: int
         sess = _sessions.get(sid)
         if not sess:
             return
-        if "resolved_outliers" not in sess[dataset_key]:
-            sess[dataset_key]["resolved_outliers"] = []
-        sess[dataset_key]["resolved_outliers"].append({
+        ds = sess[dataset_key]
+        if "resolved_outliers" not in ds:
+            ds["resolved_outliers"] = []
+        ds["resolved_outliers"].append({
             "column": column, "row_index": row_index, "value": value
         })
-        if "kept_cells" not in sess[dataset_key]:
-            sess[dataset_key]["kept_cells"] = set()
-        sess[dataset_key]["kept_cells"].add((int(row_index), str(column)))
+        if "kept_cells" not in ds:
+            ds["kept_cells"] = set()
+        ds["kept_cells"].add((int(row_index), str(column)))
+        _invalidate_analysis_cache_locked(ds, bump_filter=True)
 
 
 def add_resolved_suspicious(sid: str, dataset_key: str, column: str, row_index: int, value=None):
@@ -240,14 +316,16 @@ def add_resolved_suspicious(sid: str, dataset_key: str, column: str, row_index: 
         sess = _sessions.get(sid)
         if not sess:
             return
-        if "resolved_suspicious" not in sess[dataset_key]:
-            sess[dataset_key]["resolved_suspicious"] = []
-        sess[dataset_key]["resolved_suspicious"].append({
+        ds = sess[dataset_key]
+        if "resolved_suspicious" not in ds:
+            ds["resolved_suspicious"] = []
+        ds["resolved_suspicious"].append({
             "column": column, "row_index": row_index, "value": value
         })
-        if "kept_cells" not in sess[dataset_key]:
-            sess[dataset_key]["kept_cells"] = set()
-        sess[dataset_key]["kept_cells"].add((int(row_index), str(column)))
+        if "kept_cells" not in ds:
+            ds["kept_cells"] = set()
+        ds["kept_cells"].add((int(row_index), str(column)))
+        _invalidate_analysis_cache_locked(ds, bump_filter=True)
 
 
 def adjust_resolved_indices(sid: str, dataset_key: str, deleted_indices: list):
@@ -257,9 +335,10 @@ def adjust_resolved_indices(sid: str, dataset_key: str, deleted_indices: list):
         sess = _sessions.get(sid)
         if not sess:
             return
+        ds = sess[dataset_key]
         del_set = set(deleted_indices)
         for key in ("resolved_outliers", "resolved_suspicious"):
-            current = sess[dataset_key].get(key, [])
+            current = ds.get(key, [])
             updated = []
             for item in current:
                 r = item.get("row_index")
@@ -269,7 +348,8 @@ def adjust_resolved_indices(sid: str, dataset_key: str, deleted_indices: list):
                 item_copy = dict(item)
                 item_copy["row_index"] = r - shift
                 updated.append(item_copy)
-            sess[dataset_key][key] = updated
+            ds[key] = updated
+        _invalidate_analysis_cache_locked(ds, bump_filter=True)
 
 
 def filter_resolved_issues(analysis: dict, resolved_outliers: list, resolved_suspicious: list) -> dict:
@@ -293,23 +373,24 @@ def filter_resolved_issues(analysis: dict, resolved_outliers: list, resolved_sus
             resolved_rows = resolved_out_map.get(col, set())
 
             remaining_indices = [idx for idx in item.get("combined_indices", []) if idx not in resolved_rows]
-            remaining_values = [v for v in item.get("outlier_values", []) if (v.get("row") if v.get("row") is not None else v.get("index")) not in resolved_rows]
+            remaining_values = [
+                v for v in item.get("outlier_values", [])
+                if (v.get("row") if v.get("row") is not None else v.get("index")) not in resolved_rows
+            ]
 
-            # If there are still unresolved outliers in this column, keep it with updated counts
             if len(remaining_indices) > 0:
                 item["combined_indices"] = remaining_indices
                 item["combined_count"] = len(remaining_indices)
                 item["outlier_values"] = remaining_values
                 new_outlier_details.append(item)
-            # If all were resolved, the column drops out entirely!
 
         filtered["outliers"]["outlier_details"] = new_outlier_details
         filtered["outliers"]["columns_with_outliers"] = len(new_outlier_details)
         filtered["outliers"]["has_outliers"] = len(new_outlier_details) > 0
 
     # 2. Filter suspicious
+    resolved_susp_map = {}
     if "suspicious" in filtered and "suspicious_issues" in filtered["suspicious"]:
-        resolved_susp_map = {}
         for r in resolved_suspicious:
             col = r.get("column")
             if col:
@@ -351,7 +432,6 @@ def filter_resolved_issues(analysis: dict, resolved_outliers: list, resolved_sus
                 continue
             if ("Suspicious" in cat or "Invalid" in cat or "Inconsisten" in cat) and col and col not in active_susp_cols:
                 continue
-            # Keep remaining affected indices in sync
             if ("Suspicious" in cat or "Invalid" in cat or "Inconsisten" in cat) and col in resolved_susp_map:
                 resolved_rows = resolved_susp_map.get(col, set())
                 rem_idx = [idx for idx in issue.get("affected_indices", []) if idx not in resolved_rows]
@@ -359,7 +439,6 @@ def filter_resolved_issues(analysis: dict, resolved_outliers: list, resolved_sus
                 issue["count"] = len(rem_idx)
                 if "row_details" in issue:
                     issue["row_details"] = [d for d in issue["row_details"] if d.get("row") not in resolved_rows]
-            # A card must disappear when its count reaches 0. Never show a count that opens to an empty list.
             if issue.get("count", 0) <= 0:
                 continue
             if isinstance(issue.get("affected_indices"), list) and len(issue.get("affected_indices")) == 0 and issue.get("category") in ("Data-Type Issues", "Missing Values", "Duplicate Rows", "Suspicious Values", "Category Inconsistencies", "Potential Outliers"):
@@ -372,37 +451,224 @@ def filter_resolved_issues(analysis: dict, resolved_outliers: list, resolved_sus
     return filtered
 
 
+def build_analysis_summary(analysis: dict, max_indices: int = 200) -> dict:
+    """Return lightweight summary/count-focused analysis payload for /api/analysis/result."""
+    if not analysis:
+        return analysis
+
+    summary = {}
+    for key in ("schema", "missing", "stats", "quality_score", "recommendations"):
+        if key in analysis:
+            summary[key] = copy.deepcopy(analysis[key])
+
+    # Duplicates summary: keep counts and at most max_indices groups
+    dups = analysis.get("duplicates")
+    if isinstance(dups, dict):
+        dup_copy = dict(dups)
+        groups = dup_copy.get("duplicate_groups", [])
+        if len(groups) > max_indices:
+            dup_copy["duplicate_groups"] = [
+                {
+                    "indices": g.get("indices", [])[:20],
+                    "count": g.get("count", 0),
+                    "row_values": g.get("row_values", {}),
+                }
+                for g in groups[:max_indices]
+            ]
+            dup_copy["groups_truncated"] = True
+            dup_copy["total_groups"] = len(groups)
+        summary["duplicates"] = dup_copy
+
+    # Outliers summary: preserve all stats/counts, cap multi-thousand index arrays
+    outs = analysis.get("outliers")
+    if isinstance(outs, dict):
+        out_copy = {
+            "columns_with_outliers": outs.get("columns_with_outliers", 0),
+            "has_outliers": outs.get("has_outliers", False),
+            "note": outs.get("note", ""),
+            "outlier_details": [],
+        }
+        for item in outs.get("outlier_details", []):
+            it = dict(item)
+            comb = it.get("combined_indices", [])
+            if len(comb) > max_indices:
+                it["combined_indices"] = comb[:max_indices]
+                it["indices_truncated"] = True
+            for method_key in ("iqr", "zscore"):
+                if isinstance(it.get(method_key), dict) and len(it[method_key].get("indices", [])) > max_indices:
+                    sub = dict(it[method_key])
+                    sub["indices"] = sub["indices"][:max_indices]
+                    sub["indices_truncated"] = True
+                    it[method_key] = sub
+            out_copy["outlier_details"].append(it)
+        summary["outliers"] = out_copy
+
+    # Types summary
+    types = analysis.get("types")
+    if isinstance(types, dict):
+        t_copy = {
+            "has_type_issues": types.get("has_type_issues", False),
+            "columns_with_issues": types.get("columns_with_issues", 0),
+            "type_issues": [],
+            "column_details": [],
+        }
+        def _trim_type_issue(iss):
+            c = dict(iss)
+            for k in ("affected_indices", "unconvertible_indices", "rounding_indices"):
+                vals = c.get(k)
+                if isinstance(vals, list) and len(vals) > max_indices:
+                    c[k] = vals[:max_indices]
+                    c["indices_truncated"] = True
+            return c
+        t_copy["type_issues"] = [_trim_type_issue(iss) for iss in types.get("type_issues", [])]
+        for col_d in types.get("column_details", []):
+            cd = dict(col_d)
+            cd["issues"] = [_trim_type_issue(iss) for iss in cd.get("issues", [])]
+            t_copy["column_details"].append(cd)
+        summary["types"] = t_copy
+
+    # Suspicious summary
+    susp = analysis.get("suspicious")
+    if isinstance(susp, dict):
+        s_copy = {
+            "has_suspicious": susp.get("has_suspicious", False),
+            "total_suspicious_count": susp.get("total_suspicious_count", 0),
+            "suspicious_issues": [],
+        }
+        for iss in susp.get("suspicious_issues", []):
+            si = dict(iss)
+            ind = si.get("indices", [])
+            if len(ind) > max_indices:
+                si["indices"] = ind[:max_indices]
+                si["indices_truncated"] = True
+            rd = si.get("row_details")
+            if isinstance(rd, list) and len(rd) > max_indices:
+                si["row_details"] = rd[:50]
+            s_copy["suspicious_issues"].append(si)
+        summary["suspicious"] = s_copy
+
+    # Issue center summary
+    if "issue_center" in analysis:
+        ic_list = []
+        for iss in analysis.get("issue_center", []):
+            ci = dict(iss)
+            aff = ci.get("affected_indices", [])
+            if len(aff) > max_indices:
+                ci["affected_indices"] = aff[:max_indices]
+                ci["indices_truncated"] = True
+                ci["total_affected"] = ci.get("count", len(aff))
+            rd = ci.get("row_details")
+            if isinstance(rd, list) and len(rd) > max_indices:
+                ci["row_details"] = rd[:50]
+            ic_list.append(ci)
+        summary["issue_center"] = ic_list
+
+    return summary
+
+
 def set_analysis(sid: str, dataset_key: str, result: dict):
     dataset_key = normalize_key(dataset_key)
     with _lock:
         sess = _sessions.get(sid)
         if not sess:
             return
-        sess[dataset_key]["analysis"] = result
-        sess[dataset_key]["state"] = "analyzed"
+        ds = sess[dataset_key]
+        ds["analysis"] = result
+        if ds.get("state") != "finalized":
+            ds["state"] = "analyzed"
+        _invalidate_analysis_cache_locked(ds)
 
 
-def get_analysis(sid: str, dataset_key: str) -> Optional[dict]:
+def get_analysis(sid: str, dataset_key: str, summary: bool = False) -> Optional[dict]:
+    """Return cached filtered analysis (full or summary view) keyed by (version, filter_version)."""
     dataset_key = normalize_key(dataset_key)
     with _lock:
         sess = _sessions.get(sid)
         if not sess:
             return None
-        raw = sess[dataset_key].get("analysis")
+        ds = sess[dataset_key]
+        raw = ds.get("analysis")
         if not raw:
             return None
-        res_out = sess[dataset_key].get("resolved_outliers", [])
-        res_susp = sess[dataset_key].get("resolved_suspicious", [])
-        return filter_resolved_issues(raw, res_out, res_susp)
+
+        cache_key = (ds.get("version", 0), ds.get("filter_version", 0))
+        if summary and ds.get("cached_summary_key") == cache_key and ds.get("cached_summary_analysis") is not None:
+            return ds["cached_summary_analysis"]
+        if not summary and ds.get("cached_filtered_key") == cache_key and ds.get("cached_filtered_analysis") is not None:
+            return ds["cached_filtered_analysis"]
+
+        if ds.get("cached_filtered_key") == cache_key and ds.get("cached_filtered_analysis") is not None:
+            filtered = ds["cached_filtered_analysis"]
+        else:
+            res_out = ds.get("resolved_outliers", [])
+            res_susp = ds.get("resolved_suspicious", [])
+            filtered = filter_resolved_issues(raw, res_out, res_susp)
+            ds["cached_filtered_analysis"] = filtered
+            ds["cached_filtered_key"] = cache_key
+
+        if summary:
+            sum_payload = build_analysis_summary(filtered)
+            ds["cached_summary_analysis"] = sum_payload
+            ds["cached_summary_key"] = cache_key
+            return sum_payload
+        return filtered
+
+
+def resolve_issue_indices(
+    sid: str,
+    dataset_key: str,
+    category: Optional[str] = None,
+    column: Optional[str] = None,
+    issue_type: Optional[str] = None,
+) -> list[int]:
+    """Resolve full affected row indices from server-side cached analysis."""
+    analysis = get_analysis(sid, dataset_key, summary=False)
+    if not analysis:
+        return []
+
+    target_cat = (category or "").strip()
+    target_col = column if column not in ("", None) else None
+
+    matched = []
+    # Check missing first if category matches Missing Values (since missing_analyzer caps preview at 50!)
+    if target_cat == "Missing Values" and target_col:
+        df = get_working_df(sid, dataset_key)
+        if df is not None and target_col in df.columns:
+            from backend.utils.df_utils import get_missing_mask
+            mask = get_missing_mask(df[target_col])
+            return [int(i) for i in df[mask].index.tolist()]
+
+    if target_cat == "Duplicate Rows":
+        dups = analysis.get("duplicates", {})
+        return [int(i) for g in dups.get("duplicate_groups", []) for i in g.get("indices", [])]
+
+    if target_cat == "Potential Outliers":
+        for d in analysis.get("outliers", {}).get("outlier_details", []):
+            if target_col is None or d.get("column") == target_col:
+                matched.extend(int(i) for i in d.get("combined_indices", []))
+        return matched
+
+    for iss in analysis.get("issue_center", []):
+        if target_cat and iss.get("category") != target_cat:
+            continue
+        if target_col is not None and iss.get("column") != target_col:
+            continue
+        if issue_type and iss.get("type") and iss.get("type") != issue_type:
+            continue
+        matched.extend(int(i) for i in iss.get("affected_indices", []))
+    # Preserve order while deduplicating
+    seen = set()
+    return [i for i in matched if not (i in seen or seen.add(i))]
 
 
 def set_original_analysis(sid: str, dataset_key: str, result: dict):
     dataset_key = normalize_key(dataset_key)
+    slim = build_analysis_summary(result) if result else None
     with _lock:
         sess = _sessions.get(sid)
         if not sess:
             return
-        sess[dataset_key]["original_analysis"] = copy.deepcopy(result)
+        sess[dataset_key]["original_analysis"] = slim
 
 
 def get_original_analysis(sid: str, dataset_key: str) -> Optional[dict]:
@@ -415,46 +681,110 @@ def get_original_analysis(sid: str, dataset_key: str) -> Optional[dict]:
 
 
 def finalize_dataset(sid: str, dataset_key: str):
+    """Persist finalized snapshot compressed to disk without duplicating working DataFrame in RAM."""
     dataset_key = normalize_key(dataset_key)
     with _lock:
         sess = _sessions.get(sid)
         if not sess:
             return
-        working = sess[dataset_key]["working_df"]
-        if working is not None:
-            sess[dataset_key]["finalized_df"] = working.copy()
-            sess[dataset_key]["state"] = "finalized"
+        ds = sess[dataset_key]
+        working = ds.get("working_df")
+        old_final_path = ds.get("finalized_path")
+
+    if working is None:
+        return
+
+    final_path = os.path.join(_storage_dir(), f"{sid}_{dataset_key}_final.pkl.gz")
+    working.to_pickle(final_path, compression="gzip")
+
+    with _lock:
+        sess = _sessions.get(sid)
+        if not sess:
+            _safe_remove_file(final_path)
+            return
+        ds = sess[dataset_key]
+        ds["finalized_df"] = None
+        ds["finalized_path"] = final_path
+        ds["state"] = "finalized"
+        ds["version"] = ds.get("version", 0) + 1
+        _invalidate_analysis_cache_locked(ds)
+
+    if old_final_path and old_final_path != final_path:
+        _safe_remove_file(old_final_path)
 
 
 def get_finalized_df(sid: str, dataset_key: str) -> Optional[pd.DataFrame]:
     dataset_key = normalize_key(dataset_key)
+    final_path = None
     with _lock:
         sess = _sessions.get(sid)
         if not sess:
             return None
-        return sess[dataset_key].get("finalized_df")
+        ds = sess[dataset_key]
+        if ds.get("finalized_df") is not None:
+            return ds["finalized_df"]
+        final_path = ds.get("finalized_path")
+    if final_path and os.path.exists(final_path):
+        return pd.read_pickle(final_path, compression="gzip")
+    return None
 
 
 def reset_working(sid: str, dataset_key: str):
+    """Restore working copy from compressed original on disk and clear cached analysis."""
     dataset_key = normalize_key(dataset_key)
+    orig = get_original_df(sid, dataset_key)
+    if orig is None:
+        return
+
+    old_final_path = None
     with _lock:
         sess = _sessions.get(sid)
         if not sess:
             return
-        orig = sess[dataset_key]["original_df"]
-        if orig is not None:
-            sess[dataset_key]["working_df"] = orig.copy()
-            sess[dataset_key]["analysis"] = None
-            sess[dataset_key]["kept_cells"] = set()
-            sess[dataset_key]["resolved_outliers"] = []
-            sess[dataset_key]["resolved_suspicious"] = []
-            sess[dataset_key]["state"] = "uploaded"
-            sess[dataset_key]["change_history"].append({
-                "action": "RESET",
-                "description": "Working dataset reset to original uploaded state.",
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-                "sequence": len(sess[dataset_key]["change_history"]) + 1,
-            })
+        ds = sess[dataset_key]
+        old_final_path = ds.get("finalized_path")
+        # If an old test stored original_df in memory directly, keep a copy; otherwise take ownership of loaded pickle
+        ds["working_df"] = orig.copy() if ds.get("original_df") is not None else orig
+        ds["finalized_df"] = None
+        ds["finalized_path"] = None
+        ds["analysis"] = None
+        ds["kept_cells"] = set()
+        ds["resolved_outliers"] = []
+        ds["resolved_suspicious"] = []
+        ds["state"] = "uploaded"
+        ds["version"] = ds.get("version", 0) + 1
+        _invalidate_analysis_cache_locked(ds, bump_filter=True)
+        ds["change_history"].append({
+            "action": "RESET",
+            "description": "Working dataset reset to original uploaded state.",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "sequence": len(ds["change_history"]) + 1,
+        })
+    if old_final_path:
+        _safe_remove_file(old_final_path)
+    gc.collect()
+
+
+def get_memory_copy_counts(sid: str, dataset_key: str = "single") -> dict:
+    """Report live DataFrame instances retained in memory for diagnostics/testing."""
+    dataset_key = normalize_key(dataset_key)
+    with _lock:
+        sess = _sessions.get(sid)
+        if not sess:
+            return {"working_in_ram": False, "original_in_ram": False, "finalized_in_ram": False, "ram_df_copies": 0}
+        ds = sess[dataset_key]
+        w = ds.get("working_df") is not None
+        o = ds.get("original_df") is not None
+        f = ds.get("finalized_df") is not None
+        return {
+            "working_in_ram": w,
+            "original_in_ram": o,
+            "finalized_in_ram": f,
+            "original_on_disk": bool(ds.get("original_path") and os.path.exists(ds["original_path"])),
+            "finalized_on_disk": bool(ds.get("finalized_path") and os.path.exists(ds["finalized_path"])),
+            "ram_df_copies": int(w) + int(o) + int(f),
+            "version": ds.get("version", 0),
+        }
 
 
 def set_comparison(sid: str, result: dict):
@@ -474,14 +804,22 @@ def get_comparison(sid: str) -> Optional[dict]:
 
 
 def delete_session(sid: str):
-    import os
+    paths_to_remove = []
     with _lock:
         sess = _sessions.pop(sid, None)
     if sess:
         for dk in ("single", "ref", "cur"):
-            p = sess.get(f"_upload_path_{dk}")
-            if p and os.path.exists(p):
-                try:
-                    os.remove(p)
-                except OSError:
-                    pass
+            paths_to_remove.append(sess.get(f"_upload_path_{dk}"))
+            ds = sess.get(dk, {})
+            if isinstance(ds, dict):
+                paths_to_remove.append(ds.get("original_path"))
+                paths_to_remove.append(ds.get("finalized_path"))
+                ds["working_df"] = None
+                ds["original_df"] = None
+                ds["finalized_df"] = None
+                ds["analysis"] = None
+                ds["cached_filtered_analysis"] = None
+                ds["cached_summary_analysis"] = None
+        for p in paths_to_remove:
+            _safe_remove_file(p)
+        gc.collect()

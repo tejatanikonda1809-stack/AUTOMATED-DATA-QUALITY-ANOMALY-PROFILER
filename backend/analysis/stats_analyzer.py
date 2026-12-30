@@ -100,6 +100,8 @@ def _categorical_stats(series: pd.Series, col: str) -> dict:
         return {"column": col, "insufficient_data": True, "message": "Insufficient data for reliable analysis"}
 
     vc = non_null.value_counts()
+    if isinstance(non_null.dtype, pd.CategoricalDtype):
+        vc = vc[vc > 0]
     total = len(non_null)
     top_values = [
         {"value": str(k), "count": int(v), "pct": round(v / total * 100, 2)}

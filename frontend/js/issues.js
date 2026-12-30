@@ -1,6 +1,6 @@
 /* issues.js — Data Quality Issue Center */
 import * as api from "./api.js";
-import { navigate, severityBadge, showModal, escHtml, renderNoDatasetState } from "./app.js";
+import { navigate, severityBadge, showModal, showAlert, escHtml, renderNoDatasetState, renderErrorWithRetry } from "./app.js";
 
 export async function renderIssues(container, dataset) {
   try {
@@ -9,8 +9,8 @@ export async function renderIssues(container, dataset) {
       renderNoDatasetState(container, "Issue Center", dataset);
       return;
     }
-  } catch {
-    renderNoDatasetState(container, "Issue Center", dataset);
+  } catch (e) {
+    renderErrorWithRetry(container, e, () => renderIssues(container, dataset), dataset);
     return;
   }
 
@@ -19,7 +19,7 @@ export async function renderIssues(container, dataset) {
     const res = await api.getAnalysis(dataset);
     renderIssueCenter(container, res.analysis, dataset);
   } catch (e) {
-    container.innerHTML = `<div class="alert alert-error">✗ ${escHtml(e.message)}</div>`;
+    renderErrorWithRetry(container, e, () => renderIssues(container, dataset), dataset);
   }
 }
 
@@ -187,24 +187,14 @@ function renderIssueList(issues) {
 }
 
 function wireIssueButtons(container, dataset, currentIssues) {
-  // Standard inspect for missing, duplicates, suspicious, outliers
+  // Standard inspect for missing, duplicates, suspicious, outliers (server-side paginated)
   container.querySelectorAll(".btn-inspect").forEach(btn => {
     btn.onclick = async () => {
       const idx = parseInt(btn.dataset.idx);
       const issue = currentIssues[idx];
-      if (!issue || !issue.affected_indices || !issue.affected_indices.length) return;
+      if (!issue || (!(issue.affected_indices && issue.affected_indices.length) && !(issue.count > 0))) return;
 
-      try {
-        const recordsRes = await api.getAffectedRows(dataset, issue.affected_indices);
-        showModal({
-          title: `Affected Records (${recordsRes.records ? recordsRes.records.length : 0}) — ${issue.category}`,
-          body: renderAffectedModalTable(recordsRes, issue),
-          showCancel: false,
-          confirmText: "Close",
-        });
-      } catch (e) {
-        showAlert(e.message, "error");
-      }
+      await showPaginatedAffectedModal(dataset, issue);
     };
   });
 
@@ -225,22 +215,30 @@ function wireIssueButtons(container, dataset, currentIssues) {
     btn.onclick = () => {
       const idx = parseInt(btn.dataset.idx);
       const issue = currentIssues[idx];
-      if (!issue || !issue.affected_indices || !issue.affected_indices.length) return;
-      const count = issue.affected_indices.length;
+      if (!issue || (!(issue.affected_indices && issue.affected_indices.length) && !(issue.count > 0))) return;
+      const count = issue.total_affected || issue.count || issue.affected_indices.length;
+      const previewIdx = (issue.affected_indices || []).slice(0, 15).join(", ");
 
       showModal({
         title: `Delete ${count} Row(s) with Suspicious Values?`,
         body: `
           <p>Delete all ${count} record(s) flagged for suspicious / invalid values in column <strong>'${escHtml(issue.column || '')}'</strong>?</p>
           <div style="margin-top:0.75rem; padding:0.6rem; background:var(--danger-bg); border:1px solid var(--danger-border); border-radius:6px; font-size:0.75rem; color:var(--danger)">
-            ⚠️ Affected row indices: ${issue.affected_indices.slice(0, 15).join(", ")}${count > 15 ? '...' : ''}
+            ⚠️ Affected row indices: ${previewIdx}${count > 15 ? '...' : ''}
           </div>
         `,
         confirmText: "Delete Affected Row(s)",
         confirmClass: "btn-danger",
         onConfirm: async () => {
           try {
-            await api.deleteRows(dataset, issue.affected_indices);
+            const isTrunc = Boolean(
+              issue.indices_truncated ||
+              (issue.count && issue.affected_indices && issue.affected_indices.length < issue.count)
+            );
+            const payload = isTrunc
+              ? { category: issue.category, column: issue.column, type: issue.type, use_server_indices: true }
+              : issue.affected_indices;
+            await api.deleteRows(dataset, payload);
             showAlert(`✓ Deleted ${count} row(s) containing suspicious values.`, "success");
             renderIssues(container, dataset);
           } catch (e) {
@@ -258,6 +256,61 @@ function wireIssueButtons(container, dataset, currentIssues) {
   container.querySelectorAll(".btn-action").forEach(btn => {
     btn.onclick = () => goClean(btn.dataset.hint, btn.dataset.col, btn.dataset.target);
   });
+}
+
+async function showPaginatedAffectedModal(dataset, issue) {
+  const pageSize = 25;
+
+  async function loadPage(page = 0) {
+    try {
+      const payload = {
+        category: issue.category,
+        column: issue.column || null,
+        type: issue.type || null,
+        from_server: Boolean(
+          issue.indices_truncated ||
+          !issue.affected_indices ||
+          !issue.affected_indices.length ||
+          (issue.count && issue.affected_indices.length < issue.count)
+        ),
+        indices: (issue.indices_truncated || (issue.count && issue.affected_indices && issue.affected_indices.length < issue.count))
+          ? null
+          : (issue.affected_indices || []),
+        page,
+        page_size: pageSize,
+      };
+      const recordsRes = await api.getAffectedRows(dataset, payload);
+      const total = recordsRes.total ?? (recordsRes.records ? recordsRes.records.length : 0);
+      const totalPages = recordsRes.total_pages || 1;
+
+      const pagerHtml = totalPages > 1 ? `
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-top:0.75rem; font-size:0.8125rem">
+          <span>Page ${page + 1} of ${totalPages} (${total.toLocaleString()} total affected records)</span>
+          <div style="display:flex; gap:0.35rem">
+            <button class="btn btn-secondary btn-sm" id="btn-aff-prev" ${page <= 0 ? "disabled" : ""}>← Previous</button>
+            <button class="btn btn-secondary btn-sm" id="btn-aff-next" ${page >= totalPages - 1 ? "disabled" : ""}>Next →</button>
+          </div>
+        </div>
+      ` : "";
+
+      showModal({
+        title: `Affected Records (${total.toLocaleString()}) — ${issue.category}`,
+        body: renderAffectedModalTable(recordsRes, issue) + pagerHtml,
+        showCancel: false,
+        confirmText: "Close",
+      });
+
+      const backdrop = document.getElementById("modal-backdrop");
+      const btnPrev = backdrop?.querySelector("#btn-aff-prev");
+      if (btnPrev) btnPrev.onclick = () => loadPage(page - 1);
+      const btnNext = backdrop?.querySelector("#btn-aff-next");
+      if (btnNext) btnNext.onclick = () => loadPage(page + 1);
+    } catch (e) {
+      showAlert(e.message, "error");
+    }
+  }
+
+  await loadPage(0);
 }
 
 async function showTypeIssueRecordsModal(dataset, column, issue) {

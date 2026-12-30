@@ -1,6 +1,6 @@
 /* comparison.js — Two Dataset Comparison Dashboard */
 import * as api from "./api.js";
-import { navigate, severityBadge, fmtNum, escHtml, showAlert } from "./app.js";
+import { navigate, severityBadge, fmtNum, escHtml, showAlert, renderErrorWithRetry } from "./app.js";
 
 export async function renderComparison(container) {
   container.innerHTML = `<div class="loading-overlay" style="min-height:200px"><div class="spinner spinner-lg"></div><div class="loading-text">Analyzing dataset comparison...</div></div>`;
@@ -46,12 +46,7 @@ export async function renderComparison(container) {
       renderComparisonDashboard(container, res.comparison, true);
     }
   } catch (e) {
-    container.innerHTML = `
-      <div class="card">
-        <div class="card-title">⚖️ Comparison Error</div>
-        <div class="alert alert-error">✗ ${escHtml(e.message)}</div>
-      </div>
-    `;
+    renderErrorWithRetry(container, e, () => renderComparison(container), "ref");
   }
 }
 

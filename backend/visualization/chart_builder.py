@@ -147,15 +147,17 @@ def _bar(df, config):
         plot_df = df.copy()
         plot_df[agg_col] = clean_numeric_series(plot_df[agg_col])
         if agg == "mean":
-            data = plot_df.groupby(col, observed=False)[agg_col].mean().reset_index()
+            data = plot_df.groupby(col, observed=True)[agg_col].mean().reset_index()
         elif agg == "sum":
-            data = plot_df.groupby(col, observed=False)[agg_col].sum().reset_index()
+            data = plot_df.groupby(col, observed=True)[agg_col].sum().reset_index()
         else:
-            data = plot_df.groupby(col, observed=False)[agg_col].count().reset_index()
+            data = plot_df.groupby(col, observed=True)[agg_col].count().reset_index()
         fig = px.bar(data, x=col, y=agg_col, title=title,
                      color_discrete_sequence=["#2563eb"])
     else:
-        vc = df[col].value_counts().reset_index()
+        vc_raw = df[col].value_counts()
+        vc_raw = vc_raw[vc_raw > 0]
+        vc = vc_raw.reset_index()
         vc.columns = [col, "count"]
         fig = px.bar(vc.head(30), x=col, y="count", title=title,
                      color_discrete_sequence=["#2563eb"])
@@ -171,6 +173,7 @@ def _pie(df, config):
     group_other = config.get("group_other", True)
     
     vc = df[col].value_counts(dropna=False)
+    vc = vc[vc > 0]
     if len(vc) > 15 and group_other:
         top10 = vc.head(10)
         other_sum = vc.iloc[10:].sum()
@@ -229,7 +232,9 @@ def _line(df, config):
 
 def _frequency(df, config):
     col = config["x"]
-    vc = df[col].value_counts().head(20).reset_index()
+    vc_raw = df[col].value_counts()
+    vc_raw = vc_raw[vc_raw > 0]
+    vc = vc_raw.head(20).reset_index()
     vc.columns = [col, "frequency"]
     fig = px.bar(vc, x=col, y="frequency",
                  title=f"Frequency of {col}",

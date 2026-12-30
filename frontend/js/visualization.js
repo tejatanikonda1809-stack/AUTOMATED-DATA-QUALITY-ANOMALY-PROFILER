@@ -1,6 +1,6 @@
 /* visualization.js — Interactive Plotly chart builder & Dataset Overview (5 Auto Charts) */
 import * as api from "./api.js";
-import { showAlert, showModal, escHtml, renderNoDatasetState, getPlotlyThemeLayout } from "./app.js";
+import { showAlert, showModal, escHtml, renderNoDatasetState, renderErrorWithRetry, getPlotlyThemeLayout } from "./app.js";
 
 // In-memory gallery storage per session
 const savedGallery = [];
@@ -12,8 +12,8 @@ export async function renderViz(container, dataset) {
       renderNoDatasetState(container, "Visualization", dataset);
       return;
     }
-  } catch {
-    renderNoDatasetState(container, "Visualization", dataset);
+  } catch (e) {
+    renderErrorWithRetry(container, e, () => renderViz(container, dataset), dataset);
     return;
   }
 
@@ -78,7 +78,7 @@ export async function renderViz(container, dataset) {
       const avail = await api.getAvailableCharts(dataset);
       renderVizBuilder(subContent, dataset, avail);
     } catch (e) {
-      subContent.innerHTML = `<div class="alert alert-error">✗ ${escHtml(e.message)}</div>`;
+      renderErrorWithRetry(subContent, e, () => showBuilder(), dataset);
     }
   };
 

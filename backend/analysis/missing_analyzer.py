@@ -47,7 +47,12 @@ def detect_identifier_column(series: pd.Series, col_name: str) -> dict:
             "label": "Identifier-like column",
             "reason": "; ".join(reasons),
         }
-    elif has_name_signal and (series.dtype == "object" or pd.api.types.is_integer_dtype(series)):
+    elif has_name_signal and (
+        series.dtype == "object"
+        or pd.api.types.is_string_dtype(series)
+        or isinstance(series.dtype, pd.CategoricalDtype)
+        or pd.api.types.is_integer_dtype(series)
+    ):
         # Column name strongly suggests ID (e.g. customer_id, order_code) even if not 100% unique
         return {
             "is_identifier": True,
